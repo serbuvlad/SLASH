@@ -108,29 +108,21 @@ uint16_t hotplug_errno_to_vrtd_ret(int err)
  */
 int pci_bdf_prefix(const char *bdf, char out_prefix[VRTD_PCI_BDF_LEN])
 {
-    if (bdf == NULL || out_prefix == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(bdf == NULL || out_prefix == NULL, EINVAL);
 
     const char *dot = strrchr(bdf, '.');
     if (dot == NULL || dot == bdf) {
         /* No dot — input is already board-level (DDDD:BB:DD).  Copy as-is. */
         size_t len = strlen(bdf);
-        if (len == 0 || len >= VRTD_PCI_BDF_LEN) {
-            errno = (len == 0) ? EINVAL : ENAMETOOLONG;
-            return -1;
-        }
+        FAIL_ERRNO_IF(len == 0, EINVAL);
+        FAIL_ERRNO_IF(len >= VRTD_PCI_BDF_LEN, ENAMETOOLONG);
         memcpy(out_prefix, bdf, len);
         out_prefix[len] = '\0';
         return 0;
     }
 
     size_t prefix_len = (size_t)(dot - bdf);
-    if (prefix_len >= VRTD_PCI_BDF_LEN) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
+    FAIL_ERRNO_IF(prefix_len >= VRTD_PCI_BDF_LEN, ENAMETOOLONG);
 
     memcpy(out_prefix, bdf, prefix_len);
     out_prefix[prefix_len] = '\0';
@@ -159,16 +151,10 @@ int pci_bdf_prefix(const char *bdf, char out_prefix[VRTD_PCI_BDF_LEN])
  */
 int pci_bdf_set_function(const char *bdf, uint8_t func, char out_bdf[VRTD_PCI_BDF_LEN])
 {
-    if (bdf == NULL || out_bdf == NULL || func > 7) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(bdf == NULL || out_bdf == NULL || func > 7, EINVAL);
 
     size_t len = strnlen(bdf, VRTD_PCI_BDF_LEN);
-    if (len == 0 || len >= VRTD_PCI_BDF_LEN) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(len == 0 || len >= VRTD_PCI_BDF_LEN, EINVAL);
 
     /* Find the "domain:bus:device" prefix length.  If the input contains
      * a '.', the prefix is everything before it.  Otherwise the entire
@@ -181,10 +167,7 @@ int pci_bdf_set_function(const char *bdf, uint8_t func, char out_bdf[VRTD_PCI_BD
         prefix_len = len;
     }
 
-    if (prefix_len + 2 >= VRTD_PCI_BDF_LEN) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
+    FAIL_ERRNO_IF(prefix_len + 2 >= VRTD_PCI_BDF_LEN, ENAMETOOLONG);
 
     /* Reconstruct: copy the "domain:bus:device" prefix, then append
      * ".N" where N is the requested function number. */

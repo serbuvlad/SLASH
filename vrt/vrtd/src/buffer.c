@@ -37,6 +37,8 @@
  * error path from buffer_init() can safely call it.
  */
 
+#define _GNU_SOURCE
+
 #include "buffer.h"
 #include "utils.h"
 
@@ -115,11 +117,7 @@ static int buffer_init(struct buffer *buf,
                        uint32_t mm_channel,
                        const struct slash_qdma_qpair_add *qpair_params)
 {
-    if (buf == NULL) {
-        errno = EINVAL;
-        LOG(LOG_ERR, "Failed to initialize buffer: invalid output pointer");
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(buf == NULL, EINVAL, LOG_ERR, "Failed to initialize buffer: invalid output pointer");
 
     /* Zero-initialise all fields so cleanup_buffer() can safely inspect
      * the flags (allocation_valid, qpair_created) on early failure. */
@@ -334,6 +332,7 @@ struct buffer *buffer_create_raw(struct slash_qdma *qdma,
         return NULL;
     }
 
+    _cleanup_(cleanup_bufferp)
     struct buffer *buf = calloc(1, sizeof(*buf));
     if (buf == NULL) {
         LOG(LOG_ERR, "buffer_create_raw: failed to allocate buffer struct: %m");
@@ -372,7 +371,6 @@ struct buffer *buffer_create_raw(struct slash_qdma *qdma,
 
         if (slash_qdma_qpair_add(qdma, &qpair) != 0) {
             LOG(LOG_ERR, "buffer_create_raw: failed to add qpair %u: %m", (unsigned int)i);
-            cleanup_buffer(buf);
             return NULL;
         }
 
@@ -382,7 +380,6 @@ struct buffer *buffer_create_raw(struct slash_qdma *qdma,
 
         if (slash_qdma_qpair_start(qdma, qpair.qid) != 0) {
             LOG(LOG_ERR, "buffer_create_raw: failed to start qpair %u: %m", qpair.qid);
-            cleanup_buffer(buf);
             return NULL;
         }
     }
@@ -393,14 +390,16 @@ struct buffer *buffer_create_raw(struct slash_qdma *qdma,
     if (buf->fd < 0) {
         LOG(LOG_ERR, "buffer_create_raw: failed to get combined fd for %u qpairs: %m",
             (unsigned int)buf->qpair_count);
-        cleanup_buffer(buf);
         return NULL;
     }
 
     LOG(LOG_DEBUG, "Raw buffer created phys_addr=0x%llx size=%llu qpairs=%u",
         (unsigned long long)phys_addr, (unsigned long long)size,
         (unsigned int)buf->qpair_count);
-    return buf;
+
+    struct buffer *ret = buf;
+    buf = NULL; /* ownership transferred to caller */
+    return ret;
 }
 
 /**

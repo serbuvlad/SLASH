@@ -29,9 +29,17 @@
 #include "serve.h"
 
 struct flash_worker;
+struct plugin_set;
 
 struct vrtd {
     struct config *config;
+
+    /**
+     * @brief The plugins of @ref config, loaded and initialized (owning, NULL
+     * if the configuration names none).  Replaced together with @ref config
+     * on reload.
+     */
+    struct plugin_set *plugins;
 
     struct client_ptr_array clients;
     uint64_t next_conn_id;
@@ -54,6 +62,7 @@ struct vrtd {
      * device list.
      */
     bool async_device_op_in_progress;
+    bool rescan_pending; /**< Link restored while the worker owned the device list. */
 
     /**
      * @brief Client connection IDs whose buffer cleanup is deferred while an

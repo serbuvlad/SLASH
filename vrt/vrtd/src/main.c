@@ -47,34 +47,26 @@
 #include "device.h"
 #include "flash_worker.h"
 #include "signals.h"
+#include "serve.h"
 #include "hotplug.h"
-
-/*
- * The deferred work timer fires every 20ms to poll for completion of
- * asynchronous design writes (e.g. bitstream loads to the FPGA fabric).
- * These operations are initiated by client requests but complete
- * asynchronously via the QDMA subsystem; a 20ms polling interval strikes
- * a balance between responsiveness and CPU overhead -- fast enough that
- * clients see sub-frame latency, slow enough to avoid busy-spinning.
- */
-#define VRTD_DEFERRED_WORK_INTERVAL_USEC (20ULL * 1000ULL)
+#include "plugin_set.h"
 
 static void log_startup(void);
+static int setup(struct vrtd *state, sd_event **evp);
 static int configure_watchdog(sd_event *ev);
 static int configure_signals(sd_event *ev, struct vrtd *state);
-
-/* Signals the event loop handles (shutdown path); blocked in every thread. */
-static const int loop_signals[] = {SIGINT, SIGTERM, SIGQUIT, SIGHUP};
 static int configure_sockets(sd_event *ev, struct vrtd *state);
 static int configure_background_tasks(sd_event *ev, struct vrtd *state);
 static int block_signals(const int *signals, size_t n);
 static int create_listening_unix_socket(const char *path);
 static int register_listening_socket(sd_event *ev, struct vrtd *state, int fd, const char *name);
-
-void globals_init();
-void globals_destroy();
+static void globals_init(void);
+static void globals_destroy(void);
 
 static char *created_socket_path = NULL;
+
+/* Signals the event loop handles (see on_event_signal()). */
+static const int handled_signals[] = {SIGINT, SIGTERM, SIGQUIT, SIGHUP};
 
 int main(void)
 {
@@ -84,104 +76,18 @@ int main(void)
 
     globals_init();
 
-    int ret = config_load(&state.config);
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to load config");
-        exit(EXIT_FAILURE);
-    }
-
-    ret = devices_discover_and_open(&state.devices);
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to load devices");
-        exit(EXIT_FAILURE);
-    }
-
-    LOG(LOG_INFO, "Discovered %zu device(s)", state.devices.len);
-
-    /*
-     * The flash worker runs long cfgmem programming jobs (AMI PDI download +
-     * reset) off the event-loop thread so the loop stays responsive enough to
-     * feed the systemd watchdog while a device is being reprogrammed.
-     */
-    /*
-     * Block the signals the event loop handles BEFORE any other thread exists.
-     * A signal mask is per thread and is inherited at pthread_create(); the
-     * flash worker started below would otherwise keep SIGTERM & co. unblocked,
-     * a process-directed SIGTERM could be delivered to it, and the default
-     * action would kill the daemon without running the event loop's handler
-     * (and with it serve_enable_disabled_links() on the way out).
-     */
-    ret = block_signals(loop_signals, SIZEOF_ARRAY(loop_signals));
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to block the event-loop signals");
-        exit(EXIT_FAILURE);
-    }
-
-    state.flash_worker = flash_worker_create();
-    if (state.flash_worker == NULL) {
-        LOG(LOG_CRIT, "Failed to create flash worker");
-        exit(EXIT_FAILURE);
-    }
-
     _cleanup_(sd_event_unrefp)
     sd_event *ev = NULL;
-    ret = sd_event_default(&ev);
-    if (ret < 0) {
-        LOG(LOG_CRIT, "Failed to allocate event loop: %s", strerrordesc_np(-ret));
-        exit(EXIT_FAILURE);
-    }
-
-    /*
-     * Enable the systemd watchdog so that systemd can detect if vrtd
-     * becomes unresponsive (e.g. blocked on a stuck QDMA ioctl or
-     * deadlocked).  sd_event_set_watchdog() automatically sends
-     * keepalive pings at half the interval configured in the unit file
-     * (WatchdogSec=); if we stop pinging, systemd will restart us.
-     */
-    ret = configure_watchdog(ev);
+    int ret = setup(&state, &ev);
     if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to configure watchdog");
-        exit(EXIT_FAILURE);
-    }
-
-    ret = configure_signals(ev, &state);
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to configure signals");
-        exit(EXIT_FAILURE);
-    }
-
-    ret = configure_sockets(ev, &state);
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to configure sockets");
-        exit(EXIT_FAILURE);
-    }
-
-    ret = configure_background_tasks(ev, &state);
-    if (ret == -1) {
-        LOG(LOG_CRIT, "Failed to configure background tasks");
-        exit(EXIT_FAILURE);
-    }
-
-    ret = sd_notify(0, "READY=1");
-    if (ret < 0) {
-        LOG(LOG_CRIT, "Failed to notify ready: %s", strerrordesc_np(-ret));
-        exit(EXIT_FAILURE);
-    } else if (ret == 0) {
-        LOG(LOG_INFO, "No notification socket");
+        cleanup_plugin_setp(&state.plugins);
+        return EXIT_FAILURE;
     }
 
     ret = sd_event_loop(ev);
-
-    /*
-     * The loop has stopped: re-enable any root-port link a client still
-     * keeps disabled (LINK_DISABLE) while the hotplug handle is still open,
-     * so that a daemon restart never leaves a link down.
-     */
-    serve_enable_disabled_links(&state);
-
     if (ret < 0) {
         LOG(LOG_CRIT, "Critical error: %s", strerrordesc_np(-ret));
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
 
     (void) sd_notify(0, "STOPPING=1");
@@ -191,9 +97,14 @@ int main(void)
         created_socket_path = NULL;
     }
 
-    cleanup_flash_worker(state.flash_worker);
-    state.flash_worker = NULL;
+    cleanup_flash_workerp(&state.flash_worker);
+    state.async_device_op_in_progress = false;
+    hotplug_drain_rescan(&state);
+    serve_enable_disabled_links(&state);
     uint64_array_free(&state.deferred_buffer_cleanup_conn_ids);
+
+    /* Before the log closes, so plugins can log while they finalize. */
+    cleanup_plugin_setp(&state.plugins);
 
     globals_destroy();
     vrtd_log_close();
@@ -201,6 +112,76 @@ int main(void)
     return ret;
 }
 
+/**
+ * Bring the daemon up: load the configuration, open the devices, start the
+ * flash worker, and wire everything into a new event loop (*evp), then tell
+ * systemd we are ready.
+ *
+ * @return 0 on success, -1 on failure (logged at LOG_CRIT).
+ */
+static int setup(struct vrtd *state, sd_event **evp)
+{
+    /*
+     * Block the handled signals before any thread exists: threads inherit
+     * the mask, and a worker thread that left them unblocked would receive
+     * SIGHUP/SIGTERM itself and be killed by the default action, taking the
+     * daemon down without a reload or a clean shutdown.
+     */
+    int ret = block_signals(handled_signals, SIZEOF_ARRAY(handled_signals));
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to block signals");
+
+    ret = config_load(&state->config);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to load config");
+
+    /* A plugin may enforce policy, so vrtd does not run without all of them. */
+    ret = plugin_set_load(state->config, &state->plugins);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to load plugins");
+
+    ret = devices_discover_and_open(&state->devices);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to load devices");
+
+    LOG(LOG_INFO, "Discovered %zu device(s)", state->devices.len);
+
+    /*
+     * The flash worker runs long cfgmem programming jobs (AMI PDI download +
+     * reset) off the event-loop thread so the loop stays responsive enough to
+     * feed the systemd watchdog while a device is being reprogrammed.
+     */
+    state->flash_worker = flash_worker_create();
+    PROPAGATE_ERROR_NULL_LOG(state->flash_worker, LOG_CRIT, "Failed to create flash worker");
+
+    ret = sd_event_default(evp);
+    PROPAGATE_ERROR_SD_LOG(ret, LOG_CRIT, "Failed to allocate event loop");
+
+    sd_event *ev = *evp;
+
+    /*
+     * Enable the systemd watchdog so that systemd can detect if vrtd
+     * becomes unresponsive (e.g. blocked on a stuck QDMA ioctl or
+     * deadlocked).  sd_event_set_watchdog() automatically sends
+     * keepalive pings at half the interval configured in the unit file
+     * (WatchdogSec=); if we stop pinging, systemd will restart us.
+     */
+    ret = configure_watchdog(ev);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to configure watchdog");
+
+    ret = configure_signals(ev, state);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to configure signals");
+
+    ret = configure_sockets(ev, state);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to configure sockets");
+
+    ret = configure_background_tasks(ev, state);
+    PROPAGATE_ERROR_LOG(ret, LOG_CRIT, "Failed to configure background tasks");
+
+    ret = sd_notify(0, "READY=1");
+    PROPAGATE_ERROR_SD_LOG(ret, LOG_CRIT, "Failed to notify ready");
+    if (ret == 0) {
+        LOG(LOG_INFO, "No notification socket");
+    }
+
+    return 0;
+}
 
 /**
  * Initialize the logging backend once and emit the startup banner.
@@ -209,7 +190,7 @@ int main(void)
  * systemd service, setting VRTD_LOG=<path> switches all LOG() output to that
  * file.  Startup fails if the requested log file cannot be opened.
  */
-static void log_startup()
+static void log_startup(void)
 {
     if (vrtd_log_init() == -1) {
         exit(EXIT_FAILURE);
@@ -223,19 +204,15 @@ static int configure_signals(sd_event *ev, struct vrtd *state)
     struct sigaction sa_ignore = { .sa_handler = SIG_IGN };
     int ret = sigemptyset(&sa_ignore.sa_mask);
     PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Error manipulating signal set");
-    
+
     ret = sigaction(SIGPIPE, &sa_ignore, NULL);
     PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Failed to ignore SIGPIPE");
 
-    /* Already blocked in main() before the first thread was created; harmless
-     * to repeat here for the main thread, and it keeps this function complete
-     * on its own. */
-    ret = block_signals(loop_signals, SIZEOF_ARRAY(loop_signals));
-    PROPAGATE_ERROR(ret);
-
-    for (size_t i = 0; i < SIZEOF_ARRAY(loop_signals); i++) {
-        ret = sd_event_add_signal(ev, NULL, loop_signals[i], on_event_signal, state);
-        PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to add event source: %s", sigabbrev_np(loop_signals[i]));
+    /* handled_signals are already blocked (see setup()); the event loop
+     * receives them through a signalfd. */
+    for (size_t i = 0; i < SIZEOF_ARRAY(handled_signals); i++) {
+        ret = sd_event_add_signal(ev, NULL, handled_signals[i], on_event_signal, state);
+        PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to add event source: %s", sigabbrev_np(handled_signals[i]));
     }
 
     return 0;
@@ -249,19 +226,17 @@ static int block_signals(const int *signals, size_t n)
         sigaddset(&set, signals[i]);
     }
 
-    /* pthread_sigmask(): the process may already be multithreaded, and POSIX
-     * leaves sigprocmask() undefined in that case. */
     int ret = pthread_sigmask(SIG_BLOCK, &set, NULL);
     if (ret != 0) {
         errno = ret;
         ret = -1;
     }
-    PROPAGATE_ERROR_STDC_LOG(ret,LOG_CRIT, "Failed to mask signals");
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_CRIT, "Failed to mask signals");
 
     return 0;
 }
 
-static int configure_sockets(sd_event *ev, struct vrtd *state)  
+static int configure_sockets(sd_event *ev, struct vrtd *state)
 {
     _cleanup_(cleanup_argv)
     char **names = NULL;
@@ -276,50 +251,51 @@ static int configure_sockets(sd_event *ev, struct vrtd *state)
 
         ret = sd_is_socket(fd, AF_UNIX, SOCK_SEQPACKET, 1);
         PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to get state of socket %s", name);
-        if (ret == 0) {
-            LOG(LOG_ERR, "Bad socket type %s", name);
-            return -1;
-        }
+        FAIL_IF_LOG(ret == 0, LOG_ERR, "Bad socket type %s", name);
 
         ret = register_listening_socket(ev, state, fd, name);
         PROPAGATE_ERROR(ret);
     }
 
     const char *env_socket_path = getenv("VRTD_SOCKET");
-    if (env_socket_path != NULL && env_socket_path[0] != '\0') {
-        int fd = create_listening_unix_socket(env_socket_path);
-        PROPAGATE_ERROR(fd);
+    if (env_socket_path == NULL || env_socket_path[0] == '\0') {
+        FAIL_IF_LOG(n_fds == 0, LOG_ERR, "No socket provided");
+        return 0;
+    }
 
-        ret = register_listening_socket(ev, state, fd, env_socket_path);
-        if (ret == -1) {
-            (void) close(fd);
-            (void) unlink(env_socket_path);
-            return -1;
-        }
-    } else if (n_fds == 0) {
-        LOG(LOG_ERR, "No socket provided");
+    int fd = create_listening_unix_socket(env_socket_path);
+    PROPAGATE_ERROR(fd);
+
+    ret = register_listening_socket(ev, state, fd, env_socket_path);
+    if (ret == -1) {
+        (void) close(fd);
+        (void) unlink(env_socket_path);
         return -1;
     }
 
     return 0;
 }
 
+/* Remove a bound socket file again, unless ownership was handed off (NULL). */
+static void cleanup_unlinkp(const char **pathp)
+{
+    if (*pathp != NULL) {
+        (void) unlink(*pathp);
+    }
+
+    *pathp = NULL;
+}
+
 static int create_listening_unix_socket(const char *path)
 {
-    if (path == NULL || path[0] == '\0') {
-        errno = EINVAL;
-        LOG(LOG_ERR, "VRTD_SOCKET must not be empty");
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(path == NULL || path[0] == '\0', EINVAL, LOG_ERR, "VRTD_SOCKET must not be empty");
 
     struct sockaddr_un addr = {0};
     size_t path_len = strlen(path);
-    if (path_len >= sizeof(addr.sun_path)) {
-        errno = ENAMETOOLONG;
-        LOG(LOG_ERR, "VRTD_SOCKET path is too long: %s", path);
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(path_len >= sizeof(addr.sun_path), ENAMETOOLONG, LOG_ERR,
+                      "VRTD_SOCKET path is too long: %s", path);
 
+    _cleanup_(cleanup_fd)
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     PROPAGATE_ERROR_STDC_LOG(fd, LOG_ERR, "Failed to create VRTD_SOCKET listener %s", path);
 
@@ -329,38 +305,27 @@ static int create_listening_unix_socket(const char *path)
     (void) unlink(path);
 
     int ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (ret == -1) {
-        LOG(LOG_ERR, "Failed to bind VRTD_SOCKET listener %s: %m", path);
-        (void) close(fd);
-        return -1;
-    }
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Failed to bind VRTD_SOCKET listener %s", path);
+
+    _cleanup_(cleanup_unlinkp)
+    const char *bound_path = path;
 
     ret = chmod(path, 0666);
-    if (ret == -1) {
-        LOG(LOG_ERR, "Failed to chmod VRTD_SOCKET listener %s: %m", path);
-        (void) close(fd);
-        (void) unlink(path);
-        return -1;
-    }
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Failed to chmod VRTD_SOCKET listener %s", path);
 
     ret = listen(fd, SOMAXCONN);
-    if (ret == -1) {
-        LOG(LOG_ERR, "Failed to listen on VRTD_SOCKET listener %s: %m", path);
-        (void) close(fd);
-        (void) unlink(path);
-        return -1;
-    }
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Failed to listen on VRTD_SOCKET listener %s", path);
 
     free(created_socket_path);
     created_socket_path = strdup(path);
-    if (created_socket_path == NULL) {
-        LOG(LOG_ERR, "Failed to remember VRTD_SOCKET path %s: %m", path);
-        (void) close(fd);
-        (void) unlink(path);
-        return -1;
-    }
+    PROPAGATE_ERROR_NULL_STDC_LOG(created_socket_path, LOG_ERR, "Failed to remember VRTD_SOCKET path %s", path);
 
-    return fd;
+    /* Success: keep the socket file and hand the descriptor to the caller. */
+    bound_path = NULL;
+    ret = fd;
+    fd = -1;
+
+    return ret;
 }
 
 static int register_listening_socket(sd_event *ev, struct vrtd *state, int fd, const char *name)
@@ -438,12 +403,12 @@ static int configure_background_tasks(sd_event *ev, struct vrtd *state)
     return 0;
 }
 
-void globals_init(void)
+static void globals_init(void)
 {
     hotplug_global_init();
 }
 
-void globals_destroy(void)
+static void globals_destroy(void)
 {
     hotplug_global_destroy();
 }

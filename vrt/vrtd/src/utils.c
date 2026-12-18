@@ -18,6 +18,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#define _GNU_SOURCE
+
 #include "utils.h"
 
 #include <errno.h>
@@ -82,11 +84,12 @@ void vrtd_log_close(void)
     log_stream = NULL;
 }
 
-void vrtd_log(int priority, const char *fmt, ...)
+void vrtd_logv(int priority, const char *fmt, va_list args)
 {
-    va_list args;
+    /* Both backends may clobber errno; callers log on failure paths and then
+     * hand errno to their own caller, so restore it. */
+    int saved_errno = errno;
 
-    va_start(args, fmt);
     if (log_stream != NULL) {
         (void) fprintf(log_stream, "vrtd[%s]: ", log_priority_name(priority));
         (void) vfprintf(log_stream, fmt, args);
@@ -94,6 +97,16 @@ void vrtd_log(int priority, const char *fmt, ...)
     } else {
         (void) sd_journal_printv(priority, fmt, args);
     }
+
+    errno = saved_errno;
+}
+
+void vrtd_log(int priority, const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    vrtd_logv(priority, fmt, args);
     va_end(args);
 }
 

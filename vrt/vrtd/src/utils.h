@@ -68,12 +68,16 @@
 #ifndef VRTD_UTILS_H
 #define VRTD_UTILS_H
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <ctype.h>
+#include <errno.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <glob.h>
 #include <systemd/sd-journal.h>
@@ -91,9 +95,16 @@ void vrtd_log_close(void);
 
 /**
  * @brief Log to the configured backend.
+ *
+ * errno is preserved across the call, so a failure path may log before
+ * returning without losing the error code its caller inspects.
  */
 void vrtd_log(int priority, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+
+/** @brief va_list form of vrtd_log(); also preserves errno. */
+void vrtd_logv(int priority, const char *fmt, va_list args)
+    __attribute__((format(printf, 2, 0)));
 
 /** @brief Shorthand for vrtd_log, cast to void to suppress unused-result warnings. */
 #define LOG (void) vrtd_log
@@ -212,7 +223,7 @@ static inline uint64_t bit_ceil_u64(uint64_t n) {
 #endif
 
 /** @brief Branch-prediction hint: expression is expected to be false. */
-#ifndef unlikey
+#ifndef unlikely
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #endif
 
@@ -280,6 +291,29 @@ static inline uint64_t bit_ceil_u64(uint64_t n) {
 #define PROPAGATE_ERROR_SD_LOG(RET, LOGLEVEL, FMT, ...) \
     _PROPAGATE_ERROR_INTERNAL_LOG(RET, (_ret < 0), return -1, LOGLEVEL, FMT ": %s", ##__VA_ARGS__, strerrordesc_np(-_ret))
 
+/*
+ * Condition-based failure.
+ *
+ * Where PROPAGATE_ERROR_* inspect the value an expression returned, the
+ * FAIL_*_IF macros test a condition the caller spells out and return -1 from
+ * the calling function when it holds.  The _ERRNO variants also set errno, so
+ * the caller sees the code named here (LOG preserves errno, and a message may
+ * use %m to print it).
+ */
+
+/** @brief Return -1 if @p COND holds. No logging. */
+#define FAIL_IF(COND) \
+    ({ if (unlikely(COND)) { return -1; } })
+/** @brief Log and return -1 if @p COND holds. */
+#define FAIL_IF_LOG(COND, LOGLEVEL, FMT, ...) \
+    ({ if (unlikely(COND)) { LOG(LOGLEVEL, FMT, ##__VA_ARGS__); return -1; } })
+/** @brief Set errno to @p ERR and return -1 if @p COND holds. No logging. */
+#define FAIL_ERRNO_IF(COND, ERR) \
+    ({ if (unlikely(COND)) { errno = (ERR); return -1; } })
+/** @brief Set errno to @p ERR, log, and return -1 if @p COND holds. */
+#define FAIL_ERRNO_IF_LOG(COND, ERR, LOGLEVEL, FMT, ...) \
+    ({ if (unlikely(COND)) { errno = (ERR); LOG(LOGLEVEL, FMT, ##__VA_ARGS__); return -1; } })
+
 /**
  * @brief Convert a glob(3) error code to a human-readable string.
  * @param err The glob error code (0, GLOB_NOSPACE, GLOB_ABORTED, or GLOB_NOMATCH).
@@ -314,6 +348,23 @@ void cleanup_free(void *p) {
     free(*ptr);
 
     *ptr = NULL;
+}
+
+/**
+ * @brief Cleanup function for a file descriptor.
+ *
+ * Suitable for use with @c _cleanup_. Closes the descriptor if it is valid
+ * (>= 0) and sets it to -1, so ownership can be handed off by assigning -1.
+ *
+ * @param fd Address of an @c int file descriptor variable.
+ */
+static inline
+void cleanup_fd(int *fd) {
+    if (*fd >= 0) {
+        (void) close(*fd);
+    }
+
+    *fd = -1;
 }
 
 /**

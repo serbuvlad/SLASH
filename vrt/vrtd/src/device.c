@@ -77,27 +77,17 @@ static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out)
     static const char ctl_prefix[] = "/dev/slash_ctl";
     const char *card;
 
-    if (ctl_path == NULL || out == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(ctl_path == NULL || out == NULL, EINVAL);
 
     *out = NULL;
-    if (strncmp(ctl_path, ctl_prefix, sizeof(ctl_prefix) - 1) != 0) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(strncmp(ctl_path, ctl_prefix, sizeof(ctl_prefix) - 1) != 0, EINVAL);
 
     card = ctl_path + sizeof(ctl_prefix) - 1;
-    if (*card == '\0' || strspn(card, "0123456789") != strlen(card)) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(*card == '\0' || strspn(card, "0123456789") != strlen(card), EINVAL);
 
     _cleanup_(cleanup_free)
     char *qdma_path = NULL;
-    if (asprintf(&qdma_path, "/dev/slash_qdma_ctl%s", card) < 0)
-        return -1;
+    PROPAGATE_ERROR(asprintf(&qdma_path, "/dev/slash_qdma_ctl%s", card));
 
     *out = slash_qdma_open(qdma_path);
     if (*out == NULL) {
@@ -138,15 +128,7 @@ int devices_discover_and_open(struct device_ptr_array *devices)
         return 0; // not an error: just no devices
     }
 
-    if (ret != 0) {
-        LOG(
-            LOG_ERR,
-            "Error matching pattern /dev/slash_ctl*: %s",
-            glob_err_to_string(ret)
-        );
-
-        return -1;
-    }
+    FAIL_IF_LOG(ret != 0, LOG_ERR, "Error matching pattern /dev/slash_ctl*: %s", glob_err_to_string(ret));
 
     LOG(LOG_INFO, "Discovered %zu device(s) matching /dev/slash_ctl*", g.gl_pathc);
 

@@ -39,15 +39,54 @@
 #define VRTD_CONFIG_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 #include "array.h"
 
 /**
- * @brief Per-device permission flags.
+ * @brief Per-device permissions a role can grant.
+ *
+ * Each value is one key of a device-scoped @c [role:\<name\>:\<device\>]
+ * section; permission_name() returns the key.  A device_policy stores the
+ * granted set as a bitmask of PERMISSION_BIT() values.
+ */
+enum permission {
+    PERMISSION_BAR_ACCESS,     /**< "bar-access": mmap device BARs. */
+    PERMISSION_QDMA,           /**< "qdma": create and operate QDMA queue pairs. */
+    PERMISSION_BUFFER,         /**< "buffer": allocate and release DMA buffers. */
+    PERMISSION_DESIGN_WRITE,   /**< "design-write": program FPGA designs. */
+    PERMISSION_CFGMEM_PROGRAM, /**< "cfgmem-program": program cfgmem through AMI and reset. */
+    PERMISSION_CLOCK,          /**< "clock": get and set clock frequencies. */
+    PERMISSION_PCIE_HOTPLUG,   /**< "pcie-hotplug": PCIe hotplug, reset and shell state. */
+    PERMISSION_RAW_MEM_ACCESS, /**< "raw-mem-access": DMA at caller-chosen addresses. */
+
+    PERMISSION_COUNT, /**< Not a permission. Bounds a walk over the whole set. */
+};
+
+/** @brief The device_policy::permissions bit for permission @p P. */
+#define PERMISSION_BIT(P) (UINT32_C(1) << (P))
+
+/**
+ * @brief Return the config key naming @p permission.
+ * @return A static string, or "unknown" for an out-of-range value.
+ */
+const char *permission_name(enum permission permission);
+
+/**
+ * @brief Look up a permission by its config key.
+ * @param      name        Config key, e.g. "qdma".
+ * @param[out] permission  Receives the permission on success.
+ * @return 0 on success, -1 if @p name is not a permission key.
+ */
+int permission_from_name(const char *name, enum permission *permission);
+
+/**
+ * @brief Per-device permissions of a role.
  *
  * Each device_policy entry maps a device (identified by board-level BDF
- * string, e.g. "0000:03:00") to a set of subsystem-level permissions.
+ * string, e.g. "0000:03:00") to the set of permissions granted on it.
  * The special BDF string "any" acts as a wildcard matching all devices.
  *
  * During authorization, the auth layer looks up the target device's BDF
@@ -57,29 +96,38 @@
 struct device_policy {
     /** @brief Normalized BDF string ("DDDD:BB:DD") or "any" (heap-allocated, owning). */
     char *bdf; /* owning */
-    /** @brief If true, the client may mmap BAR regions on this device. */
-    bool bar;
-    /** @brief If true, the client may create/operate QDMA queue pairs on this device. */
-    bool qdma;
-    /** @brief If true, the client may allocate/release DMA buffers on this device. */
-    bool buffer;
-    /** @brief If true, the client may program FPGA bitstreams on this device. */
-    bool design_write;
-    /** @brief If true, the client may program cfgmem through AMI and reset this device. */
-    bool cfgmem_program;
-    /** @brief If true, the client may get/set clock frequencies on this device. */
-    bool clock;
-    /** @brief If true, the client may perform PCIe hotplug operations on this device. */
-    bool pcie_hotplug;
-    /** @brief If true, the client may open raw DMA buffers at caller-specified device addresses (bypasses allocator). */
-    bool raw_mem_access;
+    /** @brief Granted permissions, a bitmask of PERMISSION_BIT() values. */
+    uint32_t permissions;
 };
+
+/** @brief True if @p dp grants @p permission. */
+static inline
+bool device_policy_grants(const struct device_policy *dp, enum permission permission)
+{
+    return (dp->permissions & PERMISSION_BIT(permission)) != 0;
+}
 
 /**
  * @brief Release all resources owned by a device_policy (bdf string).
  * @param dp Pointer to the device_policy to clean up.
  */
 void cleanup_device_policy(struct device_policy *dp);
+
+/**
+ * @brief Cleanup helper for use with __attribute__((cleanup)).
+ * @param dpp Address of a @c struct @c device_policy pointer.
+ */
+static inline
+void cleanup_device_policyp(struct device_policy **dpp)
+{
+    if (dpp == NULL) {
+        return;
+    }
+
+    cleanup_device_policy(*dpp);
+
+    *dpp = NULL;
+}
 
 /** @brief Owning array of device_policy pointers. */
 DECLARE_OWNING_PTR_ARRAY(device_policy_ptr_array, struct device_policy *, cleanup_device_policy)
@@ -94,10 +142,9 @@ DECLARE_OWNING_PTR_ARRAY(device_policy_ptr_array, struct device_policy *, cleanu
  *     permissions, via the @c device_policies array.
  *   - Whether the client may issue informational queries (@c query).
  *
- * Per-device permissions (bar-access, qdma, buffer, design-write,
- * cfgmem-program, clock, pcie-hotplug) are specified in the config file using sub-sections of the
- * form @c [role:\<name\>:\<bdf\>], where @c \<bdf\> is a board-level PCI
- * address or "any".
+ * Per-device permissions (see @c enum @c permission) are specified in the
+ * config file using sub-sections of the form @c [role:\<name\>:\<bdf\>],
+ * where @c \<bdf\> is a board-level PCI address or "any".
  */
 struct role {
     /** @brief Human-readable name of this role (heap-allocated, owning). */
@@ -223,6 +270,32 @@ void cleanup_group_configp(struct group_config **groupp)
 DECLARE_OWNING_PTR_ARRAY(group_config_ptr_array, struct group_config *, cleanup_group_config)
 
 /**
+ * @brief A plugin to load, from a @c [plugin:\<name\>] section.
+ *
+ * The @c path key names the shared object; every other key is an option
+ * the plugin reads through vrtd_plugin_host::get_option.
+ */
+struct plugin_config {
+    /** @brief Plugin name, the \<name\> of the section (heap-allocated, owning). */
+    char *name; /* owning */
+    /** @brief Absolute path of the shared object (owning); config_load() fails if unset. */
+    char *path; /* owning */
+    /** @brief Option keys, in file order (owning). */
+    struct str_array option_keys;
+    /** @brief Option values, parallel to @c option_keys (owning). */
+    struct str_array option_values;
+};
+
+/**
+ * @brief Release all resources owned by a plugin_config, and the struct itself.
+ * @param plugin Pointer to the plugin_config to clean up.
+ */
+void cleanup_plugin_config(struct plugin_config *plugin);
+
+/** @brief Owning array of plugin_config pointers, in load order. */
+DECLARE_OWNING_PTR_ARRAY(plugin_config_ptr_array, struct plugin_config *, cleanup_plugin_config)
+
+/**
  * @brief Top-level daemon configuration container.
  *
  * Owns all roles, user mappings, and group mappings.  The @c default_user
@@ -242,12 +315,15 @@ struct config {
     /** @brief Per-GID group configuration entries (owning array). */
     struct group_config_ptr_array groups;
 
+    /** @brief Plugins to load, in the order their sections first appear (owning array). */
+    struct plugin_config_ptr_array plugins;
+
     /** @brief If true, use mock devices instead of real hardware (for testing). */
     bool mock_device;
 };
 
 /**
- * @brief Release all resources owned by the config (roles, users, groups).
+ * @brief Release all resources owned by the config (roles, users, groups, plugins).
  * @param config Pointer to the config to clean up.
  */
 void cleanup_config(struct config *config);
@@ -279,6 +355,20 @@ void cleanup_configp(struct config **configp)
  * @return 0 on success, -1 on error (logged via sd_journal).
  */
 int config_load(struct config **config);
+
+/**
+ * @brief Normalize a PCI address to the board-level form "DDDD:BB:DD".
+ *
+ * Strips a trailing ".F" function suffix and expands the short form "BB:DD"
+ * to "0000:BB:DD".  The device selector "any" is passed through unchanged.
+ *
+ * @param      input    The address to normalize.
+ * @param[out] out      Receives the normalized, NUL-terminated address.
+ * @param      out_len  Size of @p out.
+ * @return 0 on success; -1 with errno EINVAL for a malformed address or
+ *         ENAMETOOLONG if it does not fit @p out.  Does not log.
+ */
+int bdf_normalize(const char *input, char *out, size_t out_len);
 
 /**
  * @brief Allocate a new empty role and assign it a name.

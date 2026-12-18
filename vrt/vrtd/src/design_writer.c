@@ -150,10 +150,7 @@ static void cleanup_qdma_buffer(struct slash_qdma_buffer *buf)
 static int round_up_to_page_size(size_t len, uint64_t *rounded_len)
 {
     PROPAGATE_ERROR_NULL_LOG(rounded_len, LOG_ERR, "Invalid rounded_len output pointer");
-    if (len == 0) {
-        errno = EINVAL;
-        PROPAGATE_ERROR_STDC_LOG(-1, LOG_ERR, "Design writer input file is empty");
-    }
+    FAIL_ERRNO_IF_LOG(len == 0, EINVAL, LOG_ERR, "Design writer input file is empty: %m");
 
     long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) {
@@ -161,10 +158,12 @@ static int round_up_to_page_size(size_t len, uint64_t *rounded_len)
     }
 
     uint64_t granule = (uint64_t)page_size;
-    if ((uint64_t)len > UINT64_MAX - (granule - 1)) {
-        errno = EOVERFLOW;
-        PROPAGATE_ERROR_STDC_LOG(-1, LOG_ERR, "Design writer input file is too large");
-    }
+    FAIL_ERRNO_IF_LOG(
+        (uint64_t)len > UINT64_MAX - (granule - 1),
+        EOVERFLOW,
+        LOG_ERR,
+        "Design writer input file is too large: %m"
+    );
 
     *rounded_len = (((uint64_t)len + granule - 1) / granule) * granule;
     return 0;
@@ -185,9 +184,8 @@ static int realloc_alligned_memory(void **bufp, size_t old_size, size_t new_size
 {
     void *new_buf;
     int ret = posix_memalign(&new_buf, 4096, new_size);
-    if (ret != 0) {
-        PROPAGATE_ERROR_LOG(-1, LOG_ERR, "Failed to allocate memory: %s", strerrordesc_np(ret));
-    }
+    /* posix_memalign() returns its error rather than setting errno. */
+    FAIL_ERRNO_IF_LOG(ret != 0, ret, LOG_ERR, "Failed to allocate memory: %m");
 
     memcpy(new_buf, *bufp, old_size);
 
@@ -216,23 +214,20 @@ static ssize_t read_entire_file(int fd, void **bufp)
     size_t size = 0;
 
     _cleanup_(cleanup_free)
-    uint8_t *buf;
+    uint8_t *buf = NULL;
     int ret = posix_memalign((void **)&buf, 4096, capacity);
-    if (ret != 0) {
-        PROPAGATE_ERROR_LOG(-1, LOG_ERR, "Failed to allocate memory for file buffer: %s", strerrordesc_np(ret));
-    }
+    /* posix_memalign() returns its error rather than setting errno. */
+    FAIL_ERRNO_IF_LOG(ret != 0, ret, LOG_ERR, "Failed to allocate memory for file buffer: %m");
 
     for (;;) {
         ssize_t n = read(fd, buf + size, capacity - size);
         if (n == 0) { // EOF
             break;
         }
-        if (n == -1) {
-            if (errno == EINTR) {
-                continue;
-            }
-            PROPAGATE_ERROR_STDC_LOG(-1, LOG_ERR, "Failed to read file");
+        if (n == -1 && errno == EINTR) {
+            continue;
         }
+        PROPAGATE_ERROR_STDC_LOG(n, LOG_ERR, "Failed to read file");
         size += (size_t)n;
 
         /* Grow the buffer if full */
@@ -243,9 +238,13 @@ static ssize_t read_entire_file(int fd, void **bufp)
         }
 
         /* Enforce the maximum bitstream size limit */
-        if (capacity > VRTD_DESIGN_WRITER_MAX_BYTES) {
-            PROPAGATE_ERROR_LOG(-1, LOG_ERR, "File size exceeds design writer maximum supported size of %zu bytes", (size_t)VRTD_DESIGN_WRITER_MAX_BYTES);
-        }
+        FAIL_ERRNO_IF_LOG(
+            capacity > VRTD_DESIGN_WRITER_MAX_BYTES,
+            EFBIG,
+            LOG_ERR,
+            "File size exceeds design writer maximum supported size of %zu bytes",
+            (size_t)VRTD_DESIGN_WRITER_MAX_BYTES
+        );
     }
 
     *bufp = buf;
@@ -299,10 +298,12 @@ static int transfer_all_at_pos(struct design_writer *writer, const void *buf, si
         SLASH_QDMA_XFER_H2C
     );
     PROPAGATE_ERROR_STDC_LOG(transferred, LOG_ERR, "Failed to transfer design writer payload");
-    if ((uint64_t)transferred != (uint64_t)len) {
-        errno = EIO;
-        PROPAGATE_ERROR_STDC_LOG(-1, LOG_ERR, "Short design writer transfer");
-    }
+    FAIL_ERRNO_IF_LOG(
+        (uint64_t)transferred != (uint64_t)len,
+        EIO,
+        LOG_ERR,
+        "Short design writer transfer: %m"
+    );
 
     return 0;
 }
@@ -414,19 +415,6 @@ static void *design_writer_thread(void *arg)
 }
 
 /**
- * Cleanup helper: close a file descriptor and reset it to -1.
- */
-static void cleanup_close_fd(int *fdp)
-{
-    if (fdp == NULL || *fdp < 0) {
-        return;
-    }
-
-    (void) close(*fdp);
-    *fdp = -1;
-}
-
-/**
  * Cleanup helper for _cleanup_ attribute: unlock a mutex pointer-to-pointer.
  *
  * Used with the _cleanup_ attribute to ensure a mutex is unlocked when the
@@ -457,7 +445,7 @@ static void design_writer_release_qpair(struct design_writer *writer)
         return;
     }
 
-    cleanup_close_fd(&writer->fd);
+    cleanup_fd(&writer->fd);
 
     if (writer->qpair_created && writer->qdma != NULL) {
         if (writer->qpair_started && slash_qdma_qpair_stop(writer->qdma, writer->qid) == -1) {
@@ -511,7 +499,7 @@ static void design_writer_release_resources(struct design_writer *writer)
         writer->thread_started = false;
     }
 
-    cleanup_close_fd(&writer->input_fd);
+    cleanup_fd(&writer->input_fd);
     design_writer_release_qpair(writer);
 
     writer->qdma = NULL;
@@ -551,9 +539,8 @@ static void cleanup_design_writer_resourcesp(struct design_writer **writerp)
 static int design_writer_init_sync_primitives(struct design_writer *writer)
 {
     int pthread_ret = pthread_mutex_init(&writer->mutex, NULL);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to initialize design writer mutex (code=%d)",
         pthread_ret
@@ -561,9 +548,8 @@ static int design_writer_init_sync_primitives(struct design_writer *writer)
     writer->mutex_initialized = true;
 
     pthread_ret = pthread_cond_init(&writer->cond, NULL);
-    ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to initialize design writer condition variable (code=%d)",
         pthread_ret
@@ -638,9 +624,8 @@ static int design_writer_open_qpair(struct design_writer *writer)
 static int design_writer_start_thread(struct design_writer *writer)
 {
     int pthread_ret = pthread_create(&writer->thread, NULL, design_writer_thread, writer);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to create design writer thread (code=%d)",
         pthread_ret
@@ -782,9 +767,8 @@ int design_writer_submit_fd(struct design_writer *writer, int fd)
     PROPAGATE_ERROR_LOG(ret, LOG_WARNING, "Failed to enqueue design write request");
 
     int pthread_ret = pthread_mutex_lock(&writer->mutex);
-    ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to lock design writer mutex (code=%d)",
         pthread_ret
@@ -797,14 +781,12 @@ int design_writer_submit_fd(struct design_writer *writer, int fd)
         (void) pthread_cond_wait(&writer->cond, &writer->mutex);
     }
 
-    ret = writer->stop ? -1 : 0;
-    PROPAGATE_ERROR_LOG(ret, LOG_WARNING, "Design writer stopped before transfer completed");
+    FAIL_IF_LOG(writer->stop, LOG_WARNING, "Design writer stopped before transfer completed");
 
     /* Propagate any error captured by the worker thread */
     int last_error = writer->last_error;
-    ret = last_error == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        last_error != 0,
         LOG_WARNING,
         "Design writer transfer failed (code=%d)",
         last_error
@@ -835,17 +817,11 @@ int design_writer_submit_fd(struct design_writer *writer, int fd)
 int design_writer_submit_fd_async(struct design_writer *writer, int fd)
 {
     PROPAGATE_ERROR_NULL_LOG(writer, LOG_ERR, "design_writer_submit_fd_async called with null writer");
-    PROPAGATE_ERROR_LOG(
-        (fd >= 0) ? 0 : -1,
-        LOG_ERR,
-        "design_writer_submit_fd_async called with invalid fd %d",
-        fd
-    );
+    FAIL_IF_LOG(fd < 0, LOG_ERR, "design_writer_submit_fd_async called with invalid fd %d", fd);
 
     int pthread_ret = pthread_mutex_lock(&writer->mutex);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to lock design writer mutex (code=%d)",
         pthread_ret
@@ -854,8 +830,11 @@ int design_writer_submit_fd_async(struct design_writer *writer, int fd)
     pthread_mutex_t *locked_mutex = &writer->mutex;
 
     /* Reject if the writer is busy, stopping, or already has a pending fd */
-    ret = (writer->stop || writer->busy || writer->input_fd >= 0) ? -1 : 0;
-    PROPAGATE_ERROR_LOG(ret, LOG_WARNING, "Design writer is busy or stopping");
+    FAIL_IF_LOG(
+        writer->stop || writer->busy || writer->input_fd >= 0,
+        LOG_WARNING,
+        "Design writer is busy or stopping"
+    );
 
     /* Hand off the fd to the worker thread */
     writer->input_fd = fd;
@@ -887,9 +866,8 @@ int design_writer_poll_result(struct design_writer *writer, bool *done, int *las
     PROPAGATE_ERROR_NULL_LOG(last_error, LOG_ERR, "design_writer_poll_result called with null last_error pointer");
 
     int pthread_ret = pthread_mutex_lock(&writer->mutex);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(
-        ret,
+    FAIL_IF_LOG(
+        pthread_ret != 0,
         LOG_ERR,
         "Failed to lock design writer mutex (code=%d)",
         pthread_ret

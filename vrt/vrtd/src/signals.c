@@ -49,9 +49,10 @@
 
 #include "state.h"
 #include "config.h"
+#include "plugin_set.h"
 #include "utils.h"
 
-int reload_config(struct vrtd *state);
+static int reload_config(struct vrtd *state);
 
 /**
  * sd_event signal callback dispatched when SIGINT, SIGTERM, SIGHUP, or
@@ -85,7 +86,7 @@ int on_event_signal(sd_event_source *s, const struct signalfd_siginfo *si, void 
 
     case SIGHUP: {
         LOG(LOG_INFO, "Received SIGHUP, reloading configuration");
-        reload_config(state);
+        (void) reload_config(state);
         break;
     }
 
@@ -102,18 +103,31 @@ int on_event_signal(sd_event_source *s, const struct signalfd_siginfo *si, void 
 /**
  * Reload the daemon's configuration from disk.
  *
- * Existing client role assignments are invalidated (cleaned up) so that each
- * client's role is re-resolved from the new configuration on its next request.
- * This avoids disconnecting clients simply because the config file changed.
- *
- * If loading the new configuration fails, the old config has already been
- * freed -- the daemon continues to run but all role lookups will fail until
- * a subsequent successful reload or restart.
+ * The new configuration is loaded first and only replaces the live one if it
+ * loads successfully; a broken file leaves the daemon running on the previous
+ * configuration.  On success, existing client role assignments are invalidated
+ * so that each client's role is re-resolved from the new configuration on its
+ * next request.  This avoids disconnecting clients simply because the config
+ * file changed.
  */
-int reload_config(struct vrtd *state)
+static int reload_config(struct vrtd *state)
 {
-    /* Invalidate cached roles for every connected client so they are
-     * re-evaluated against the incoming configuration. */
+    _cleanup_(cleanup_configp)
+    struct config *config = NULL;
+    int ret = config_load(&config);
+    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to reload configuration; keeping the previous one");
+
+    /*
+     * Bring up the new configuration's plugins before retiring the current
+     * ones, so a plugin that fails to load leaves the daemon as it was.
+     */
+    _cleanup_(cleanup_plugin_setp)
+    struct plugin_set *plugins = NULL;
+    ret = plugin_set_load(config, &plugins);
+    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to load the plugins of the new configuration; "
+                        "keeping the previous configuration");
+
+    /* Cached roles were merged from the old configuration; rebuild them lazily. */
     for (size_t i = 0; i < state->clients.len; i++) {
         struct client *client = state->clients.d[i];
         assert(client != NULL);
@@ -121,10 +135,14 @@ int reload_config(struct vrtd *state)
         cleanup_rolep(&client->role);
     }
 
-    cleanup_configp(&state->config);
+    cleanup_config(state->config);
+    state->config = config;
+    config = NULL;
 
-    int ret = config_load(&state->config);
-    PROPAGATE_ERROR(ret);
+    struct plugin_set *old_plugins = state->plugins;
+    state->plugins = plugins;
+    plugins = NULL;
+    cleanup_plugin_set(old_plugins);
 
     LOG(LOG_INFO, "Configuration reloaded successfully");
 

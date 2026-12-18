@@ -47,7 +47,7 @@ Key responsibilities:
 | Path | Contents |
 |------|----------|
 | `src/` | Daemon source code (C11) |
-| `include/vrtd/` | Public wire-protocol headers shared with libvrtd |
+| `include/vrtd/` | Public headers: the wire protocol shared with libvrtd, and the plugin interface |
 | `libvrtd/` | C client library for the vrtd wire protocol |
 | `libvrtdpp/` | C++ RAII wrapper around libvrtd |
 | `conf/` | Default configuration file (`vrtd.conf`) |
@@ -90,6 +90,73 @@ The daemon reads its configuration from `/etc/vrt/vrtd.conf` (see
 `conf/vrtd.conf` for the default format). The configuration file uses
 an INI-style format to define roles, user permissions, and per-device
 access rules.
+
+## Plugins
+
+vrtd can load plugins: shared objects that register callbacks on client
+requests, for example to audit requests or to add site policy on top of the
+role configuration. Each plugin is a `[plugin:<name>]` section of the
+configuration:
+
+```ini
+[plugin:audit]
+path = /usr/lib/vrt/plugins/audit.so   ; required, absolute
+log-file = /var/log/vrtd-audit.log     ; any other key is a plugin option
+```
+
+- A *pre* callback runs after vrtd's own validation and authorization, and
+  may reject the request with a status: a plugin can narrow access, never
+  widen it. A *post* callback sees the final status and response of every
+  request, including rejected ones.
+- The shared object and every directory above it must be owned by root (or
+  by the vrtd user) and must not be writable by group or others; sticky
+  directories such as `/tmp` are accepted.
+- If a plugin fails to load or initialize, vrtd does not start. A SIGHUP
+  reload loads the new plugins first and, if one fails, keeps the previous
+  configuration and plugins.
+- Plugins run inside the daemon, on its event loop: a callback must not
+  block, and a crash in a plugin takes vrtd down.
+
+Plugins are written against `<vrtd/plugin.h>`, which documents the full
+interface. With CMake, link `vrtd::plugin_api`:
+
+```cmake
+find_package(vrtd REQUIRED)
+add_library(audit MODULE audit.c)
+target_link_libraries(audit PRIVATE vrtd::plugin_api)
+```
+
+`tests/test_plugin.c` uses every part of the interface.
+
+### Inspecting PDIs
+
+Plugin API version 2 adds an optional inspector. Rebuild plugins against the
+new header. During initialization, register for each operation your policy
+covers. For example, a plugin with an `inspect` callback and its own byte
+limit can register for all three programming requests.
+
+```c
+const uint32_t ops[] = {
+    VRTD_REQ_DESIGN_WRITE, VRTD_REQ_CFGMEM_PROGRAM, VRTD_REQ_CFGMEM_PROGRAM_START,
+};
+for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+    if (host->register_pdi_inspector(host, ops[i], max_bytes, inspect, user) < 0)
+        return -1;
+}
+```
+
+After authorization and ordinary pre hooks, vrtd copies the input once into
+a sealed memory file. Each inspector receives the request metadata, a
+read-only byte pointer and the length. Return `VRTD_RET_OK` to proceed or
+an error such as `VRTD_RET_AUTH_ERROR` to stop before any shell switch or
+programming. Only the approved copy goes to the worker. Copy failures also
+stop the request. An opcode without inspectors keeps its original fd path.
+
+Inspection requires a nonempty regular file or memfd. Design writes use the
+remaining bytes from the current offset. Flash uses the whole file. The
+smallest registered byte limit applies before copying. Copying and inspection
+run synchronously on the event loop, delaying other clients and watchdog
+notifications. Allow for the snapshot in addition to the worker’s buffers.
 
 ## Minimum toolchain versions
 

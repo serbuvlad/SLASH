@@ -23,6 +23,8 @@
  * @brief Implementation of the shell build-ID shell-variant check.
  */
 
+#define _GNU_SOURCE
+
 #include "shell_build_id.h"
 
 #include <errno.h>
@@ -82,31 +84,27 @@ int build_id_check_shell(
     }
 
     enum vrtd_shell_type reported = build_id_read_shell(bar);
-    if (reported == VRTD_SHELL_UNKNOWN) {
-        LOG(
-            LOG_ERR,
-            "%s: shell build-ID register at BAR%d+0x%x did not respond; cannot confirm "
-            "the %s shell is loaded",
-            context,
-            BUILD_ID_BAR_NUMBER,
-            BUILD_ID_REG_HI,
-            build_id_shell_name(expected)
-        );
-        errno = EIO;
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(
+        reported == VRTD_SHELL_UNKNOWN,
+        EIO,
+        LOG_ERR,
+        "%s: shell build-ID register at BAR%d+0x%x did not respond; cannot confirm "
+        "the %s shell is loaded",
+        context,
+        BUILD_ID_BAR_NUMBER,
+        BUILD_ID_REG_HI,
+        build_id_shell_name(expected)
+    );
 
-    if (reported != expected) {
-        LOG(
-            LOG_ERR,
-            "%s: hardware reports the %s shell but vrtd expected the %s shell",
-            context,
-            build_id_shell_name(reported),
-            build_id_shell_name(expected)
-        );
-        errno = EIO;
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(
+        reported != expected,
+        EIO,
+        LOG_ERR,
+        "%s: hardware reports the %s shell but vrtd expected the %s shell",
+        context,
+        build_id_shell_name(reported),
+        build_id_shell_name(expected)
+    );
 
     return 0;
 }

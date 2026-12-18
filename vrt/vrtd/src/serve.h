@@ -30,11 +30,9 @@
  *
  * The client I/O state machine is driven by the systemd sd-event loop:
  *   1. A complete request is read into @c inb.
- *   2. The request is dispatched (auth-checked, then executed).
+ *   2. The request is dispatched (validated and authorized per the request
+ *      table, then executed; see request.h).
  *   3. The response is written from @c outb.
- *
- * Return codes from request handlers use the SERVE_CONTINUE / SERVE_DISCONNECT
- * convention to tell the I/O loop whether to keep or drop the connection.
  */
 
 #ifndef VRTD_SERVE_H
@@ -49,6 +47,17 @@
 #include "array.h"
 
 struct device;
+struct vrtd;
+
+/**
+ * Interval of the deferred-work timer, which polls for completion of
+ * asynchronous design writes and device operations.  20 ms keeps clients'
+ * latency well below a frame without busy-spinning.
+ */
+#define VRTD_DEFERRED_WORK_INTERVAL_USEC (20ULL * 1000ULL)
+
+/** @brief Maximum number of descriptors sent with one response. */
+#define CLIENT_MAX_OUT_FDS 2
 
 /**
  * @brief Per-client connection state for the vrtd daemon.
@@ -65,20 +74,18 @@ struct client {
      *  Sized to VRTD_MSG_MAX_SIZE bytes. */
     uint8_t outb[VRTD_MSG_MAX_SIZE];
 
-    /** @brief Client AF_UNIX socket file descriptor. */
+    /** @brief Client AF_UNIX socket file descriptor (owning). */
     int fd;
 
-    /** @brief File descriptor received from the client via SCM_RIGHTS ancillary data. */
+    /** @brief Descriptor received via SCM_RIGHTS with the current request, or -1 (owning). */
     int in_fd;
-    /** @brief True when @c in_fd contains a valid received file descriptor. */
-    bool have_in_fd;
 
-    /** @brief File descriptors to send back to the client via SCM_RIGHTS ancillary data. */
-    int out_fds[2];
-    /** @brief Number of valid descriptors in @c out_fds. */
+    /** @brief Descriptors to send with the response via SCM_RIGHTS. */
+    int out_fds[CLIENT_MAX_OUT_FDS];
+    /** @brief Whether each of @c out_fds is closed once sent (or dropped). */
+    bool out_fd_owned[CLIENT_MAX_OUT_FDS];
+    /** @brief Number of valid entries in @c out_fds. */
     uint32_t out_fd_count;
-    /** @brief True when @c out_fds contains at least one valid file descriptor to transmit. */
-    bool have_out_fd;
 
     /** @brief True when a complete request has been read into @c inb and is awaiting dispatch. */
     bool have_request;
@@ -108,7 +115,7 @@ struct client {
 
     /** @brief Back-pointer to the global daemon state (non-owning). */
     struct vrtd *state;
-    /** @brief Role assigned to this client based on UID/GID credential lookup (non-owning). */
+    /** @brief Merged role, built on the first authorized request (owning, may be NULL). */
     struct role *role;
 
     /** @brief Systemd event source registration for this client's socket I/O. */
@@ -144,10 +151,54 @@ struct client {
 #define CLIENT_OUT_BODY(C, T) ((struct T *) ((C).outb + sizeof(struct vrtd_resp_header)))
 
 /**
+ * @brief Take ownership of the descriptor received with the current request.
+ * @return The descriptor (the caller must close it), or -1 if none was sent.
+ */
+int client_take_in_fd(struct client *client);
+
+/**
+ * @brief Queue @p fd to be sent with the response via SCM_RIGHTS.
+ *
+ * @param owned  If true the client takes ownership and closes @p fd once it
+ *               has been sent, or when the response is dropped; if false
+ *               @p fd stays owned by the caller and must outlive the send.
+ * @return 0 on success, -1 (errno EOVERFLOW) if CLIENT_MAX_OUT_FDS are queued
+ *         already, in which case an owned @p fd is closed.
+ */
+int client_queue_out_fd(struct client *client, int fd, bool owned);
+
+/** @brief Drop all queued outbound descriptors, closing the owned ones. */
+void client_release_out_fds(struct client *client);
+
+/**
+ * @brief Check that an async device operation (cfgmem program, reset) may start.
+ *
+ * Such an operation takes exclusive control of the device list, so it must not
+ * overlap another one or a design write.
+ *
+ * @param operation  Operation name for the log message.
+ * @return VRTD_RET_OK, VRTD_RET_BUSY, or VRTD_RET_INTERNAL_ERROR if there is
+ *         no flash worker.
+ */
+uint16_t async_device_op_check_idle(struct vrtd *state, const char *operation);
+
+/**
+ * @brief Record that @p client started an async device operation.
+ *
+ * Every other request is deferred until it completes.  If @p client_waits the
+ * client's response is deferred too and is delivered on completion.
+ */
+void async_device_op_started(struct client *client, bool client_waits);
+
+/**
  * @brief Release all resources owned by a client (socket, event source, buffers).
  * @param client Pointer to the client to clean up. Fields are zeroed after release.
  */
 void cleanup_client(struct client *client);
+
+/** Restore a link disabled by the connection, then rescan when the worker is idle. */
+uint16_t client_link_enable(struct client *client, const char *reason);
+void hotplug_drain_rescan(struct vrtd *state);
 
 /**
  * @brief Re-enable every root-port link still disabled by a connected client.
@@ -191,22 +242,22 @@ DECLARE_OWNING_PTR_ARRAY(client_ptr_array, struct client *, cleanup_client)
  * @param fd     The client socket file descriptor.
  * @param revents The epoll event mask (EPOLLIN, EPOLLOUT, ...).
  * @param user   Opaque pointer to the owning @c struct @c client.
- * @return 0 on success (SERVE_CONTINUE), or a negative errno on fatal error
- *         (SERVE_DISCONNECT causes the event source to be removed and the
- *         client to be freed).
+ * @return 0 on success, or -1 on a fatal error, which makes sd-event disable
+ *         the client's event source.
  */
 int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user);
 
 /**
  * @brief Deferred-work timer callback for completing asynchronous operations.
  *
- * Invoked by the systemd event loop after a short delay to poll for completion
- * of asynchronous design writes and finalize the response to the client.
+ * Invoked by the systemd event loop every VRTD_DEFERRED_WORK_INTERVAL_USEC to
+ * poll for completion of asynchronous design writes and device operations
+ * and finalize the deferred responses.
  *
  * @param s    The timer event source that fired.
  * @param usec The scheduled wakeup time in microseconds.
- * @param user Opaque pointer to the owning @c struct @c client.
- * @return 0 on success, or a negative errno on error.
+ * @param user Opaque pointer to the global @c struct @c vrtd state.
+ * @return 0 on success, or -1 on error.
  */
 int on_event_deferred_work(sd_event_source *s, uint64_t usec, void *user);
 

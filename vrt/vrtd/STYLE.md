@@ -125,6 +125,50 @@ If `bar()` returns `-1`, `foo()` immediately returns `-1`. If
 `open_resource()` returns `-1`, `foo()` logs the error (with `errno`
 context) and returns `-1`.
 
+The `PROPAGATE_ERROR` macros only fit a value that already follows one of
+the three conventions. `PROPAGATE_ERROR` tests `== -1`, so do not wrap a
+call that can return other non-zero failure values: `pthread_*` functions
+return a positive error number, AMI returns `AMI_STATUS_*`, and
+`getpwnam_r` returns its error instead of setting `errno`. Spell such
+conditions out with the `FAIL_*_IF` macros below.
+
+### The FAIL_IF macro family
+
+Where `PROPAGATE_ERROR_*` inspect the value of an expression, the
+`FAIL_*_IF` macros test a condition and return `-1` when it holds. Use
+them instead of an `if` block that only logs, sets `errno`, and returns
+`-1`.
+
+| Macro | Action when `COND` holds |
+|-------|--------------------------|
+| `FAIL_IF(COND)` | `return -1` |
+| `FAIL_IF_LOG(COND, LVL, FMT, ...)` | log, `return -1` |
+| `FAIL_ERRNO_IF(COND, ERR)` | `errno = ERR`, `return -1` |
+| `FAIL_ERRNO_IF_LOG(COND, ERR, LVL, FMT, ...)` | `errno = ERR`, log, `return -1` |
+
+The `_ERRNO` variants set `errno` before logging, so the message may print
+it with `%m`:
+
+```c
+int pci_bdf_parse(const char *bdf, struct pci_addr *out)
+{
+    FAIL_ERRNO_IF(bdf == NULL || out == NULL, EINVAL);
+
+    size_t len = strnlen(bdf, VRTD_PCI_BDF_LEN);
+    FAIL_ERRNO_IF_LOG(len >= VRTD_PCI_BDF_LEN, ENAMETOOLONG, LOG_ERR,
+                      "BDF too long: %m");
+
+    /* ... */
+}
+```
+
+Never write `PROPAGATE_ERROR_LOG(-1, ...)` to log and fail; that is what
+`FAIL_IF_LOG` is for.
+
+All of these macros contain `return -1`, so they may only be used in
+functions that follow the `-1`/`0` convention. Request handlers have their
+own family that returns a wire status; see [Request handlers](#request-handlers).
+
 ### goto-based cleanup
 
 When a function acquires multiple resources and `PROPAGATE_ERROR` alone
@@ -183,7 +227,21 @@ compiler calls `fn` with a pointer to that variable.
 | Function | Type | Action |
 |----------|------|--------|
 | `cleanup_free` | `void *` | `free()` + NULL |
+| `cleanup_fd` | `int` | `close()` if `>= 0`, then -1 |
 | `cleanup_argv` | `char **` | Frees each string, then the array, + NULL |
+
+Hand ownership off by setting the variable to `NULL` (or `-1` for a
+descriptor) once it has been transferred:
+
+```c
+_cleanup_(cleanup_fd)
+int fd = client_take_in_fd(client);   /* closed on every error return */
+
+ret = design_writer_submit_fd_async(writer, fd);
+PROPAGATE_ERROR(ret);
+
+fd = -1;                              /* the writer owns it now */
+```
 
 Module-specific cleanup functions follow the naming convention:
 - `cleanup_<type>(T *)` — primary cleanup (e.g. `cleanup_buffer`,
@@ -331,7 +389,7 @@ The following GCC/Clang extensions are used throughout vrtd:
 | Element | Convention | Examples |
 |---------|-----------|----------|
 | Functions, variables | `snake_case` | `buffer_create`, `client_id` |
-| Module prefixes | `<module>_` | `buffer_`, `allocator_`, `auth_`, `config_`, `cleanup_` |
+| Module prefixes | `<module>_` | `buffer_`, `allocator_`, `auth_`, `config_`, `request_`, `cleanup_` |
 | Cleanup functions | `cleanup_<type>` / `cleanup_<type>p` | `cleanup_buffer`, `cleanup_bufferp` |
 | Macros, constants | `UPPER_CASE` | `PROPAGATE_ERROR`, `LOG`, `HBM_REGIONS` |
 | Struct types | `struct snake_case` (no typedefs) | `struct buffer`, `struct client` |
@@ -401,6 +459,67 @@ LOG(LOG_DEBUG, "Buffer allocated: addr=0x%llx size=%llu", addr, size);
 Log levels follow the syslog convention: `LOG_CRIT`, `LOG_ERR`,
 `LOG_WARNING`, `LOG_INFO`, `LOG_DEBUG`.
 
-Prefer the `_LOG` variants of the `PROPAGATE_ERROR` macros over a
-manual `LOG` + `return -1` pair when the error propagation pattern
-fits — they are more concise and harder to get wrong.
+`LOG` preserves `errno`, so a failure path can log before returning
+without losing the error code its caller inspects.
+
+Prefer the `_LOG` variants of the `PROPAGATE_ERROR` and `FAIL_IF` macros
+over a manual `LOG` + `return -1` pair — they are more concise and harder
+to get wrong.
+
+## Request handlers
+
+Every wire opcode is described by one entry of the request table in
+`request.c`. The entry states its minimum body size, how it is authorized,
+and whether its body names a target device:
+
+```c
+/*             opcode                      handler        authorization                      */
+DEVICE_HANDLER(VRTD_REQ_GET_BAR_FD,        get_bar_fd,    AUTH_DEVICE(PERMISSION_BAR_ACCESS)),
+HANDLER(VRTD_REQ_GET_NUM_DEVICES,          get_num_devices, AUTH_QUERY),
+```
+
+`request_dispatch()` enforces the entry before the handler runs: a short
+body is answered with `VRTD_RET_BAD_REQUEST`, an unauthorized client with
+`VRTD_RET_AUTH_ERROR`, and for a `DEVICE_HANDLER` an unknown `dev_number`
+with `VRTD_RET_NOEXIST`. Do not repeat those checks in the handler. The
+table is the place to review which permission each request needs.
+
+Define the handler with `REQUEST_HANDLER(name)`. It receives the typed
+request body `body` (`struct vrtd_req_<name>`), the response body `resp`
+(`struct vrtd_resp_<name>`, pre-zeroed), `resp_size` (preset to the size of
+the response struct), and `req`, which carries the client and, for device
+requests, the resolved `req->device` and `req->dev_number`:
+
+```c
+REQUEST_HANDLER(get_bar_fd)
+{
+    const struct device *d = req->device;
+
+    FAIL_REQUEST_IF(body->bar_number >= SIZEOF_ARRAY(d->bar_files), VRTD_RET_BAD_REQUEST,
+                    LOG_WARNING, "get_bar_fd: invalid BAR number %u", (unsigned int)body->bar_number);
+
+    /* ... */
+    resp->len = bar_file->len;
+    return VRTD_RET_OK;
+}
+```
+
+Handlers return a `VRTD_RET_*` status, so they use the status counterparts
+of the error macros:
+
+| Macro | Action |
+|-------|--------|
+| `FAIL_REQUEST_IF(COND, STATUS, LVL, FMT, ...)` | log and `return STATUS` if `COND` holds |
+| `PROPAGATE_STATUS(EXPR)` | `return` the status `EXPR` evaluates to unless it is `VRTD_RET_OK` |
+
+On any status other than `VRTD_RET_OK` the reply carries no body and no
+descriptors, so a handler may fail at any point after queueing a response.
+
+Descriptors travel via `SCM_RIGHTS`:
+
+- `client_take_in_fd()` takes ownership of the descriptor sent with the
+  request (or returns -1). An untaken one is closed when the request ends.
+- `client_queue_out_fd(client, fd, owned)` queues a descriptor for the
+  reply. Pass `owned = true` for a descriptor opened only for this reply;
+  it is closed once sent. Pass `false` for one that belongs to a device or
+  buffer and stays open.

@@ -79,7 +79,7 @@ struct design_writer {
     bool busy;
     /** @brief Set to true to request the worker thread to exit its loop and terminate. */
     bool stop;
-    /** @brief Result code from the most recent write (0 = success, negative = error). */
+    /** @brief Result code from the most recent write (0 = success, otherwise a positive errno). */
     int last_error;
 
     /* Initialization tracking flags */
@@ -110,7 +110,8 @@ struct design_writer *design_writer_create(struct slash_qdma *qdma);
  * Use @c design_writer_poll_result to check for completion.
  *
  * @param writer The design writer instance.
- * @param fd     Open file descriptor for the bitstream (caller retains ownership).
+ * @param fd     Open file descriptor for the bitstream.  Ownership transfers to
+ *               the writer on success; on failure the caller still owns it.
  * @return 0 on success, -1 if the writer is already busy or on error.
  */
 int design_writer_submit_fd_async(struct design_writer *writer, int fd);
@@ -123,7 +124,7 @@ int design_writer_submit_fd_async(struct design_writer *writer, int fd);
  *
  * @param writer The design writer instance.
  * @param fd     Open file descriptor for the bitstream.
- * @return 0 on success, negative errno on failure.
+ * @return 0 on success, -1 on failure.
  */
 int design_writer_submit_fd(struct design_writer *writer, int fd);
 
@@ -135,8 +136,9 @@ int design_writer_submit_fd(struct design_writer *writer, int fd);
  *
  * @param writer          The design writer instance.
  * @param[out] done       Set to true if the write has completed, false if still in progress.
- * @param[out] last_error Set to the write result (0 = success, negative = error) when done.
- * @return 0 on success, -1 on mutex error.
+ * @param[out] last_error Set to the write result (0 = success, otherwise a positive
+ *                        errno value; ECANCELED if the writer was stopped) when done.
+ * @return 0 on success, -1 on invalid arguments or mutex error.
  */
 int design_writer_poll_result(struct design_writer *writer, bool *done, int *last_error);
 

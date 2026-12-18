@@ -48,9 +48,11 @@
  *        - `[role:<name>]`: create / update a role definition.
  *        - `[user:<name>]` or `[user:*]`: map a user (or wildcard) to roles.
  *        - `[group:<name>]`: map a group to roles.
+ *        - `[plugin:<name>]`: a plugin shared object (`path`) and its options.
  *   3. After all files are parsed, resolve the role name strings stored in
  *      each user/group config to pointers into the role array
- *      (assign_users_roles / assign_groups_roles).
+ *      (assign_users_roles / assign_groups_roles), and check that every
+ *      plugin section names an absolute path (validate_plugins).
  *
  * The config supports circular-include detection via a visited_files list, and
  * glob-based includes for drop-in configuration directories.
@@ -114,19 +116,61 @@ static int role_add_value(struct role *role, const char *name, const char *value
 static int role_device_find_and_add_value(struct config *config, const char *role_name, const char *dev_selector, const char *name, const char *value);
 static int device_policy_add_value(struct device_policy *dp, const char *name, const char *value);
 static int user_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value);
-static int user_add_value(struct user_config *user, const char *name, const char *value);
 static int group_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value);
-static int group_add_value(struct group_config *group, const char *name, const char *value);
+static int plugin_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value);
+static int validate_plugins(const struct config *config);
+static int role_names_add_value(struct str_array *role_names, const char *name, const char *value);
+static int parse_yes_no(const char *value, bool *out);
 static int set_user_uid(uid_t *uid, const char *name);
 static int set_group_gid(gid_t *gid, const char *name);
 static int assign_users_roles(struct config *config);
-static int assign_user_roles(struct config *config, struct user_config *user);
 static int assign_groups_roles(struct config *config);
-static int assign_group_roles(struct config *config, struct group_config *group);
-static struct role *role_find_or_create(struct config *config, const char *role_name);
-static int normalize_bdf(const char *input, char *out, size_t out_len);
+static int resolve_role_names(const struct config *config, const struct str_array *role_names, struct role_ref_array *roles, const char *owner_kind, const char *owner_name);
+static int role_find_or_create(struct config *config, const char *role_name, struct role **out);
 static struct device_policy *find_device_policy(const struct device_policy_ptr_array *policies, const char *bdf);
 static int find_or_create_device_policy(struct device_policy_ptr_array *policies, const char *bdf, struct device_policy **out);
+
+/* ========================================================================
+ * Permission names
+ *
+ * The config key of each per-device permission.  Indexed by enum permission
+ * so the key, the bit, and the auth check can never disagree.
+ * ======================================================================== */
+
+static const char *const permission_names[PERMISSION_COUNT] = {
+    [PERMISSION_BAR_ACCESS]     = "bar-access",
+    [PERMISSION_QDMA]           = "qdma",
+    [PERMISSION_BUFFER]         = "buffer",
+    [PERMISSION_DESIGN_WRITE]   = "design-write",
+    [PERMISSION_CFGMEM_PROGRAM] = "cfgmem-program",
+    [PERMISSION_CLOCK]          = "clock",
+    [PERMISSION_PCIE_HOTPLUG]   = "pcie-hotplug",
+    [PERMISSION_RAW_MEM_ACCESS] = "raw-mem-access",
+};
+
+static_assert(PERMISSION_COUNT <= 32, "device_policy::permissions holds 32 permissions");
+
+const char *permission_name(enum permission permission)
+{
+    if ((unsigned int) permission >= PERMISSION_COUNT) {
+        return "unknown";
+    }
+
+    return permission_names[permission];
+}
+
+int permission_from_name(const char *name, enum permission *permission)
+{
+    for (size_t i = 0; i < PERMISSION_COUNT; i++) {
+        if (strcmp(name, permission_names[i]) == 0) {
+            *permission = (enum permission) i;
+            return 0;
+        }
+    }
+
+    errno = ENOENT;
+    return -1;
+}
 
 /* ========================================================================
  * Cleanup helpers
@@ -222,6 +266,27 @@ void cleanup_group_config(struct group_config *group)
     free(group);
 }
 
+void cleanup_plugin_config(struct plugin_config *plugin)
+{
+    if (plugin == NULL) {
+        return;
+    }
+
+    free(plugin->name);
+    free(plugin->path);
+    str_array_free(&plugin->option_keys);
+    str_array_free(&plugin->option_values);
+
+    free(plugin);
+}
+
+static inline
+void cleanup_plugin_configp(struct plugin_config **pluginp)
+{
+    cleanup_plugin_config(*pluginp);
+    *pluginp = NULL;
+}
+
 /**
  * @brief Free all resources owned by a config.
  *
@@ -242,6 +307,7 @@ void cleanup_config(struct config *config)
 
     user_config_ptr_array_free(&config->users);
     group_config_ptr_array_free(&config->groups);
+    plugin_config_ptr_array_free(&config->plugins);
 
     free(config);
 }
@@ -324,7 +390,7 @@ int role_merge_add_role(struct role *dst, const struct role *src)
     /* Highest privilege wins => OR the global booleans. */
     dst->query = dst->query || src->query;
 
-    /* Merge per-device policies: find-or-create in dst, OR each subsystem flag. */
+    /* Merge per-device policies: find-or-create in dst, OR the permission sets. */
     for (size_t i = 0; i < src->device_policies.len; i++) {
         const struct device_policy *src_dp = src->device_policies.d[i];
         assert(src_dp != NULL);
@@ -333,14 +399,7 @@ int role_merge_add_role(struct role *dst, const struct role *src)
         int ret = find_or_create_device_policy(&dst->device_policies, src_dp->bdf, &dst_dp);
         PROPAGATE_ERROR(ret);
 
-        dst_dp->bar          = dst_dp->bar          || src_dp->bar;
-        dst_dp->qdma         = dst_dp->qdma         || src_dp->qdma;
-        dst_dp->buffer       = dst_dp->buffer       || src_dp->buffer;
-        dst_dp->design_write = dst_dp->design_write || src_dp->design_write;
-        dst_dp->cfgmem_program = dst_dp->cfgmem_program || src_dp->cfgmem_program;
-        dst_dp->clock        = dst_dp->clock        || src_dp->clock;
-        dst_dp->pcie_hotplug    = dst_dp->pcie_hotplug    || src_dp->pcie_hotplug;
-        dst_dp->raw_mem_access  = dst_dp->raw_mem_access  || src_dp->raw_mem_access;
+        dst_dp->permissions |= src_dp->permissions;
     }
 
     return 0;
@@ -374,8 +433,6 @@ int role_merge_add_array(struct role *dst, const struct role_ref_array *roles)
     return 0;
 }
 
-
-
 /**
  * @brief Load the vrtd configuration from disk.
  *
@@ -404,6 +461,7 @@ int config_load(struct config **configp)
     // Cleanup on error
     _cleanup_(cleanup_configp)
     struct config *config = calloc(1, sizeof(**configp));
+    PROPAGATE_ERROR_NULL_STDC_LOG(config, LOG_ERR, "Memory error allocating config");
 
     config->default_user = calloc(1, sizeof(*config->default_user));
     PROPAGATE_ERROR_NULL_LOG(config->default_user, LOG_ERR, "Memory error assigning default user");
@@ -419,7 +477,6 @@ int config_load(struct config **configp)
     }
 
     int ret = parse_file(&state, path);
-
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to parse config file");
 
     /* Phase 2: resolve role name strings to role struct pointers. */
@@ -427,6 +484,9 @@ int config_load(struct config **configp)
     PROPAGATE_ERROR(ret);
 
     ret = assign_groups_roles(config);
+    PROPAGATE_ERROR(ret);
+
+    ret = validate_plugins(config);
     PROPAGATE_ERROR(ret);
 
     LOG(LOG_INFO, "Configuration loaded successfully");
@@ -491,7 +551,7 @@ static int resolve_relative_pattern(struct config_parse_state *state, const char
  * If no files match the pattern, this is silently treated as success.
  *
  * @param state    Current parse state.
- * @param pattern  A shell glob pattern (e.g. "/etc/vrt/conf.d/*.conf").
+ * @param pattern  A shell glob pattern (e.g. every .conf file of a drop-in directory).
  * @return 0 on success, -1 on error parsing any matched file.
  */
 static int parse_file_glob(struct config_parse_state *state, const char *pattern)
@@ -583,20 +643,11 @@ static int parse_file(struct config_parse_state *state, const char *path)
 static int parse_file_unique(struct config_parse_state *state, const char *path)
 {
     int ret = ini_parse(path, parse_config_callback, state);
+    FAIL_IF_LOG(ret > 0, LOG_ERR, "Parse error at %s:%d", path, ret);
+    FAIL_IF_LOG(ret == -1, LOG_ERR, "Could not open file %s", path);
+    FAIL_IF_LOG(ret == -2, LOG_ERR, "Out of memory reading file %s", path);
     if (ret != 0) {
-        if (ret > 0) {
-            LOG(LOG_ERR, "Parse error at %s:%d", path, ret);
-            return -1;
-        } else if (ret == -1) {
-            LOG(LOG_ERR, "Could not open file %s", path);
-            return -1;
-        } else if (ret == -2) {
-            LOG(LOG_ERR, "Out of memory reading file %s", path);
-            return -1;
-        } else {
-            LOG(LOG_WARNING, "Unknown error reading file %s", path);
-            return 0;
-        }
+        LOG(LOG_WARNING, "Unknown error reading file %s", path);
     }
 
     return 0;
@@ -613,6 +664,7 @@ static int parse_file_unique(struct config_parse_state *state, const char *path)
  *   - `[role:<name>]`  -> role_find_and_add_value()  (role permission keys)
  *   - `[user:<name>]`  -> user_find_and_add_value()  (user-to-role mapping)
  *   - `[group:<name>]` -> group_find_and_add_value() (group-to-role mapping)
+ *   - `[plugin:<name>]` -> plugin_find_and_add_value() (plugin path and options)
  *
  * Uses inih convention: returns 1 on success, 0 on error.
  *
@@ -638,20 +690,14 @@ static int parse_config_callback(void *user, const char *section, const char *na
        (n = colon__ + 1, n[0] != '\0'); \
     })
 
-    int ret;
+    int ret = 0;
     const char *objname;
     struct config_parse_state *state = user;
 
     if (MATCH("", "include")) {
         ret = parse_file(state, value);
-        if (ret == -1) {
-            return 0;
-        }
     } else if (MATCH("", "include-glob")) {
         ret = parse_file_glob(state, value);
-        if (ret == -1) {
-            return 0;
-        }
     } else if (MATCH("", "enable-mock-device")) {
         state->config->mock_device = string_to_bool(value);
     } else if (MATCH_OBJECT("role", objname)) {
@@ -660,36 +706,27 @@ static int parse_config_callback(void *user, const char *section, const char *na
          * separates the role name from the device selector. */
         const char *dev_sep = strchr(objname, ':');
         if (dev_sep != NULL) {
+            _cleanup_(cleanup_free)
             char *role_name = strndup(objname, (size_t)(dev_sep - objname));
             if (role_name == NULL) {
                 LOG(LOG_ERR, "Could not allocate role name");
                 return 0;
             }
-            const char *dev_selector = dev_sep + 1;
-            ret = role_device_find_and_add_value(state->config, role_name, dev_selector, name, value);
-            free(role_name);
+            ret = role_device_find_and_add_value(state->config, role_name, dev_sep + 1, name, value);
         } else {
             ret = role_find_and_add_value(state->config, objname, name, value);
         }
-        if (ret == -1) {
-            return 0;
-        }
     } else if (MATCH_OBJECT("user", objname)) {
         ret = user_find_and_add_value(state->config, objname, name, value);
-        if (ret == -1) {
-            return 0;
-        }
     } else if (MATCH_OBJECT("group", objname)) {
         ret = group_find_and_add_value(state->config, objname, name, value);
-        if (ret == -1) {
-            return 0;
-        }
+    } else if (MATCH_OBJECT("plugin", objname)) {
+        ret = plugin_find_and_add_value(state->config, objname, name, value);
     } else {
         LOG(LOG_WARNING, "Unknown section/key: [%s] %s", section, name);
-        return 1;
     }
 
-    return 1;
+    return ret == -1 ? 0 : 1;
 
     #undef MATCH
     #undef MATCH_OBJECT
@@ -707,36 +744,20 @@ static int parse_config_callback(void *user, const char *section, const char *na
 /**
  * @brief Find or create a role by name and set a key/value on it.
  *
- * Searches config->roles for a role with the given objname. If found, applies
- * the key/value via role_add_value(). If not found, allocates a new role,
- * applies the value, and appends it to config->roles.
- *
  * @param config   The global config being built.
  * @param objname  Role name (from the section header, e.g. "admin").
- * @param name     Key name (e.g. "pcie-hotplug", "bar-access", "device").
- * @param value    Value string (e.g. "yes", "full", "any").
+ * @param name     Key name (e.g. "query-devices").
+ * @param value    Value string (e.g. "yes").
  * @return 0 on success, -1 on error.
  */
 static int role_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value)
 {
-    for (size_t i = 0; i < config->roles.len; ++i) {
-        if (strcmp(config->roles.d[i]->name, objname) == 0) {
-            return role_add_value(config->roles.d[i], name, value);
-        }
-    }
+    struct role *role = NULL;
+    int ret = role_find_or_create(config, objname, &role);
+    PROPAGATE_ERROR(ret);
 
-    _cleanup_(cleanup_rolep)
-    struct role *role = calloc(1, sizeof *role);
-    PROPAGATE_ERROR_NULL_STDC_LOG(role, LOG_ERR, "Could not allocate role");
-
-    role->name = strdup(objname);
-    PROPAGATE_ERROR_NULL_STDC_LOG(role->name, LOG_ERR, "Could not allocate role name");
-
-    int ret = role_add_value(role, name, value);
+    ret = role_add_value(role, name, value);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid key/value for role %s: '%s' = '%s'", objname, name, value);
-
-    ret = role_ptr_array_push_move(&config->roles, &role);
-    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store role %s", objname);
 
     return 0;
 }
@@ -748,9 +769,8 @@ static int role_find_and_add_value(struct config *config, const char *objname, c
  * device selector).  Supported keys:
  *   - "query-devices":"yes" | "no"  -- controls device enumeration / info queries.
  *
- * All other permissions (bar-access, qdma, buffer, design-write,
- * cfgmem-program, clock, pcie-hotplug) must be specified in device-scoped sections
- * @c [role:\<name\>:\<bdf\>].
+ * Per-device permissions (see @c enum @c permission) must be specified in
+ * device-scoped sections @c [role:\<name\>:\<bdf\>].
  *
  * @param role   The role to modify.
  * @param name   Key name.
@@ -759,21 +779,29 @@ static int role_find_and_add_value(struct config *config, const char *objname, c
  */
 static int role_add_value(struct role *role, const char *name, const char *value)
 {
-    if (strcmp(name, "query-devices") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            role->query = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            role->query = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for role query-devices: '%s'", value);
-            return -1;
-        }
-    } else {
-        LOG(LOG_ERR, "Unknown role key: '%s'", name);
-        return -1;
+    FAIL_IF_LOG(strcmp(name, "query-devices") != 0, LOG_ERR, "Unknown role key: '%s'", name);
+
+    int ret = parse_yes_no(value, &role->query);
+    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid value for role query-devices: '%s'", value);
+
+    return 0;
+}
+
+/**
+ * @brief Parse a strict "yes" / "no" config value.
+ * @return 0 on success, -1 (errno EINVAL) for any other value.
+ */
+static int parse_yes_no(const char *value, bool *out)
+{
+    if (strcmp(value, "yes") == 0) {
+        *out = true;
+        return 0;
     }
+
+    FAIL_ERRNO_IF(strcmp(value, "no") != 0, EINVAL);
+
+    *out = false;
+    return 0;
 }
 
 /* ========================================================================
@@ -784,29 +812,20 @@ static int role_add_value(struct role *role, const char *name, const char *value
  * Device policies are stored in a per-role array and looked up by BDF.
  * ======================================================================== */
 
-/**
- * @brief Normalize a BDF string to canonical board-level form "DDDD:BB:DD".
- *
- * Handles:
+/*
+ * bdf_normalize() handles:
  *   - "any" is passed through unchanged.
  *   - Short-form "BB:DD" is expanded to "0000:BB:DD".
  *   - Full-form "DDDD:BB:DD" is copied as-is.
  *   - A trailing ".F" function suffix is stripped (board-level only).
- *
- * @param input   The raw BDF string from the config file.
- * @param out     Output buffer for the normalized BDF.
- * @param out_len Size of the output buffer (must be >= 13 for "DDDD:BB:DD\0").
- * @return 0 on success, -1 on invalid format or buffer too small.
  */
-static int normalize_bdf(const char *input, char *out, size_t out_len)
+int bdf_normalize(const char *input, char *out, size_t out_len)
 {
     assert(input != NULL);
     assert(out != NULL);
 
     if (strcmp(input, "any") == 0) {
-        if (out_len < 4) {
-            return -1;
-        }
+        FAIL_ERRNO_IF(out_len < sizeof("any"), ENAMETOOLONG);
         strcpy(out, "any");
         return 0;
     }
@@ -814,10 +833,7 @@ static int normalize_bdf(const char *input, char *out, size_t out_len)
     /* Work on a mutable copy so we can strip function suffix. */
     char buf[64];
     size_t len = strlen(input);
-    if (len >= sizeof(buf)) {
-        LOG(LOG_ERR, "BDF string too long: '%s'", input);
-        return -1;
-    }
+    FAIL_ERRNO_IF(len >= sizeof(buf), ENAMETOOLONG);
     memcpy(buf, input, len + 1);
 
     /* Strip ".F" function suffix if present. */
@@ -834,24 +850,11 @@ static int normalize_bdf(const char *input, char *out, size_t out_len)
         }
     }
 
-    if (colons == 1) {
-        /* Short-form "BB:DD" -> "0000:BB:DD" */
-        int ret = snprintf(out, out_len, "0000:%s", buf);
-        if (ret < 0 || (size_t)ret >= out_len) {
-            LOG(LOG_ERR, "BDF buffer too small for '%s'", input);
-            return -1;
-        }
-    } else if (colons == 2) {
-        /* Full-form "DDDD:BB:DD" */
-        if (strlen(buf) >= out_len) {
-            LOG(LOG_ERR, "BDF buffer too small for '%s'", input);
-            return -1;
-        }
-        strcpy(out, buf);
-    } else {
-        LOG(LOG_ERR, "Invalid BDF format: '%s'", input);
-        return -1;
-    }
+    FAIL_ERRNO_IF(colons != 1 && colons != 2, EINVAL);
+
+    /* Short-form "BB:DD" -> "0000:BB:DD"; full-form "DDDD:BB:DD" is copied. */
+    int ret = snprintf(out, out_len, "%s%s", colons == 1 ? "0000:" : "", buf);
+    FAIL_ERRNO_IF(ret < 0 || (size_t)ret >= out_len, ENAMETOOLONG);
 
     return 0;
 }
@@ -894,32 +897,24 @@ static int find_or_create_device_policy(
     struct device_policy **out
 )
 {
-    struct device_policy *dp = find_device_policy(policies, bdf);
-    if (dp != NULL) {
-        *out = dp;
+    *out = find_device_policy(policies, bdf);
+    if (*out != NULL) {
         return 0;
     }
 
-    /* Allocate a new device_policy with all flags false. */
-    dp = calloc(1, sizeof(*dp));
+    /* Allocate a new device_policy granting nothing. */
+    _cleanup_(cleanup_device_policyp)
+    struct device_policy *dp = calloc(1, sizeof(*dp));
     PROPAGATE_ERROR_NULL_STDC_LOG(dp, LOG_ERR, "Could not allocate device_policy");
 
     dp->bdf = strdup(bdf);
-    if (dp->bdf == NULL) {
-        free(dp);
-        LOG(LOG_ERR, "Could not allocate BDF string: %s", strerror(errno));
-        return -1;
-    }
+    PROPAGATE_ERROR_NULL_STDC_LOG(dp->bdf, LOG_ERR, "Could not allocate BDF string");
 
-    int ret = device_policy_ptr_array_push(policies, dp);
-    if (ret != 0) {
-        free(dp->bdf);
-        free(dp);
-        LOG(LOG_ERR, "Could not store device_policy: %s", strerror(errno));
-        return -1;
-    }
+    struct device_policy *dp_ref = dp;
+    int ret = device_policy_ptr_array_push_move(policies, &dp);
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store device_policy");
 
-    *out = dp;
+    *out = dp_ref;
     return 0;
 }
 
@@ -929,40 +924,31 @@ static int find_or_create_device_policy(
  * Searches config->roles for an existing role with the given name.
  * If not found, allocates a new role and appends it to the array.
  *
- * @param config     The global config being built.
- * @param role_name  Name of the role to find or create.
- * @return Pointer to the role, or NULL on allocation error.
+ * @param      config     The global config being built.
+ * @param      role_name  Name of the role to find or create.
+ * @param[out] out        Receives the role (owned by config->roles).
+ * @return 0 on success, -1 on allocation error.
  */
-static struct role *role_find_or_create(struct config *config, const char *role_name)
+static int role_find_or_create(struct config *config, const char *role_name, struct role **out)
 {
     for (size_t i = 0; i < config->roles.len; ++i) {
         if (strcmp(config->roles.d[i]->name, role_name) == 0) {
-            return config->roles.d[i];
+            *out = config->roles.d[i];
+            return 0;
         }
     }
 
-    struct role *role = calloc(1, sizeof(*role));
-    if (role == NULL) {
-        LOG(LOG_ERR, "Could not allocate role: %s", strerror(errno));
-        return NULL;
-    }
+    _cleanup_(cleanup_rolep)
+    struct role *role = NULL;
+    int ret = role_merge_new(&role, role_name);
+    PROPAGATE_ERROR(ret);
 
-    role->name = strdup(role_name);
-    if (role->name == NULL) {
-        free(role);
-        LOG(LOG_ERR, "Could not allocate role name: %s", strerror(errno));
-        return NULL;
-    }
+    struct role *role_ref = role;
+    ret = role_ptr_array_push_move(&config->roles, &role);
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store role %s", role_name);
 
-    int ret = role_ptr_array_push(&config->roles, role);
-    if (ret != 0) {
-        free(role->name);
-        free(role);
-        LOG(LOG_ERR, "Could not store role %s: %s", role_name, strerror(errno));
-        return NULL;
-    }
-
-    return role;
+    *out = role_ref;
+    return 0;
 }
 
 /**
@@ -986,12 +972,13 @@ static int role_device_find_and_add_value(
     const char *value
 )
 {
-    struct role *role = role_find_or_create(config, role_name);
-    PROPAGATE_ERROR_NULL_LOG(role, LOG_ERR, "Could not find or create role %s", role_name);
+    struct role *role = NULL;
+    int ret = role_find_or_create(config, role_name, &role);
+    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Could not find or create role %s", role_name);
 
     /* Normalize the device selector to canonical BDF form. */
     char normalized_bdf[32];
-    int ret = normalize_bdf(dev_selector, normalized_bdf, sizeof(normalized_bdf));
+    ret = bdf_normalize(dev_selector, normalized_bdf, sizeof(normalized_bdf));
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid device selector '%s' for role %s", dev_selector, role_name);
 
     struct device_policy *dp = NULL;
@@ -1008,15 +995,9 @@ static int role_device_find_and_add_value(
 /**
  * @brief Apply a single key/value pair to a device_policy.
  *
- * Supported keys:
- *   - "bar-access":    "full"       -- grants BAR mmap access.
- *   - "qdma":          "yes" | "no" -- controls QDMA queue pair operations.
- *   - "buffer":        "yes" | "no" -- controls DMA buffer operations.
- *   - "design-write":  "yes" | "no" -- controls FPGA bitstream programming.
- *   - "cfgmem-program": "yes" | "no" -- controls AMI cfgmem programming and reset.
- *   - "clock":         "yes" | "no" -- controls clock get/set operations.
- *   - "pcie-hotplug":  "yes" | "no" -- controls per-device hotplug operations.
- *   - "raw-mem-access": "yes" | "no" -- controls raw DMA buffer open (bypasses allocator).
+ * Every key names a permission (see @c enum @c permission and
+ * permission_name()).  "bar-access" takes an access level, of which "full" is
+ * the only one; every other permission takes "yes" or "no".
  *
  * @param dp     The device_policy to modify.
  * @param name   Key name.
@@ -1025,95 +1006,25 @@ static int role_device_find_and_add_value(
  */
 static int device_policy_add_value(struct device_policy *dp, const char *name, const char *value)
 {
-    if (strcmp(name, "bar-access") == 0) {
-        if (strcmp(value, "full") == 0) {
-            dp->bar = true;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device bar-access: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "qdma") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->qdma = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->qdma = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device qdma: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "buffer") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->buffer = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->buffer = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device buffer: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "design-write") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->design_write = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->design_write = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device design-write: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "cfgmem-program") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->cfgmem_program = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->cfgmem_program = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device cfgmem-program: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "clock") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->clock = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->clock = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device clock: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "pcie-hotplug") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->pcie_hotplug = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->pcie_hotplug = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device pcie-hotplug: '%s'", value);
-            return -1;
-        }
-    } else if (strcmp(name, "raw-mem-access") == 0) {
-        if (strcmp(value, "yes") == 0) {
-            dp->raw_mem_access = true;
-            return 0;
-        } else if (strcmp(value, "no") == 0) {
-            dp->raw_mem_access = false;
-            return 0;
-        } else {
-            LOG(LOG_ERR, "Invalid value for device raw-mem-access: '%s'", value);
-            return -1;
-        }
+    enum permission permission;
+    int ret = permission_from_name(name, &permission);
+    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Unknown device policy key: '%s'", name);
+
+    bool granted = true;
+    if (permission == PERMISSION_BAR_ACCESS) {
+        FAIL_IF_LOG(strcmp(value, "full") != 0, LOG_ERR, "Invalid value for device bar-access: '%s'", value);
     } else {
-        LOG(LOG_ERR, "Unknown device policy key: '%s'", name);
-        return -1;
+        ret = parse_yes_no(value, &granted);
+        PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid value for device %s: '%s'", name, value);
     }
+
+    if (granted) {
+        dp->permissions |= PERMISSION_BIT(permission);
+    } else {
+        dp->permissions &= ~PERMISSION_BIT(permission);
+    }
+
+    return 0;
 }
 
 /* ========================================================================
@@ -1142,13 +1053,13 @@ static int device_policy_add_value(struct device_policy *dp, const char *name, c
 static int user_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value)
 {
     /* The wildcard user "*" is stored separately as default_user. */
-    if (strcmp(objname, "*") == 0) {
-        return user_add_value(config->default_user, name, value);
+    if (strcmp(objname, DEFAULT_USER_NAME) == 0) {
+        return role_names_add_value(&config->default_user->role_names, name, value);
     }
 
     for (size_t i = 0; i < config->users.len; ++i) {
         if (strcmp(config->users.d[i]->name, objname) == 0) {
-            return user_add_value(config->users.d[i], name, value);
+            return role_names_add_value(&config->users.d[i]->role_names, name, value);
         }
     }
 
@@ -1163,7 +1074,7 @@ static int user_find_and_add_value(struct config *config, const char *objname, c
     int ret = set_user_uid(&user->uid, objname);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Could not find uid for user %s", objname);
 
-    ret = user_add_value(user, name, value);
+    ret = role_names_add_value(&user->role_names, name, value);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid key/value for user %s: '%s' = '%s'", objname, name, value);
 
     ret = user_config_ptr_array_push_move(&config->users, &user);
@@ -1173,32 +1084,29 @@ static int user_find_and_add_value(struct config *config, const char *objname, c
 }
 
 /**
- * @brief Apply a single key/value pair to a user config.
+ * @brief Apply a single key/value pair of a user or group section.
  *
- * Currently the only supported key is "role", which appends a role name
- * string to the user's role_names list. Multiple `role = <name>` lines
- * allow a user to hold several roles (whose permissions are merged at
- * authorization time).
+ * The only supported key is "role", which appends a role name to
+ * @p role_names.  Multiple `role = <name>` lines allow a user or group to
+ * hold several roles (whose permissions are merged at authorization time).
  *
- * @param user   The user config to modify.
- * @param name   Key name (must be "role").
- * @param value  The role name to add.
+ * @param role_names  The role_names list of the user or group config.
+ * @param name        Key name (must be "role").
+ * @param value       The role name to add.
  * @return 0 on success, -1 on unknown key or allocation failure.
  */
-static int user_add_value(struct user_config *user, const char *name, const char *value)
+static int role_names_add_value(struct str_array *role_names, const char *name, const char *value)
 {
-    if (strcmp(name, "role") == 0) {
-        _cleanup_(cleanup_free)
-        char *role = strdup(value);
-        PROPAGATE_ERROR_NULL_STDC_LOG(role, LOG_ERR, "Could not allocate role name");
+    FAIL_ERRNO_IF(strcmp(name, "role") != 0, EINVAL);
 
-        int ret = str_array_push_move(&user->role_names, &role);
-        PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store role name for user");
+    _cleanup_(cleanup_free)
+    char *role = strdup(value);
+    PROPAGATE_ERROR_NULL_STDC_LOG(role, LOG_ERR, "Could not allocate role name");
 
-        return 0;
-    } else {
-        return -1;
-    }
+    int ret = str_array_push_move(role_names, &role);
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store role name");
+
+    return 0;
 }
 
 /* ========================================================================
@@ -1228,7 +1136,7 @@ static int group_find_and_add_value(struct config *config, const char *objname, 
 {
     for (size_t i = 0; i < config->groups.len; ++i) {
         if (strcmp(config->groups.d[i]->name, objname) == 0) {
-            return group_add_value(config->groups.d[i], name, value);
+            return role_names_add_value(&config->groups.d[i]->role_names, name, value);
         }
     }
 
@@ -1243,7 +1151,7 @@ static int group_find_and_add_value(struct config *config, const char *objname, 
     int ret = set_group_gid(&group->gid, objname);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Could not find gid for group %s", objname);
 
-    ret = group_add_value(group, name, value);
+    ret = role_names_add_value(&group->role_names, name, value);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Invalid key/value for group %s: '%s' = '%s'", objname, name, value);
 
     ret = group_config_ptr_array_push_move(&config->groups, &group);
@@ -1252,31 +1160,98 @@ static int group_find_and_add_value(struct config *config, const char *objname, 
     return 0;
 }
 
-/**
- * @brief Apply a single key/value pair to a group config.
+/* ========================================================================
+ * Plugin parsing
  *
- * Currently the only supported key is "role", which appends a role name
- * to the group's role_names list.
- *
- * @param group  The group config to modify.
- * @param name   Key name (must be "role").
- * @param value  The role name to add.
- * @return 0 on success, -1 on unknown key or allocation failure.
- */
-static int group_add_value(struct group_config *group, const char *name, const char *value)
-{
-    if (strcmp(name, "role") == 0) {
-        _cleanup_(cleanup_free)
-        char *role = strdup(value);
-        PROPAGATE_ERROR_NULL_STDC_LOG(role, LOG_ERR, "Could not allocate role name");
+ * A [plugin:<name>] section names a shared object with `path`; any other
+ * key is an option handed to the plugin.  Sections with the same name, in
+ * one file or across includes, describe the same plugin.  Plugins load in
+ * the order their sections first appear.
+ * ======================================================================== */
 
-        int ret = str_array_push_move(&group->role_names, &role);
-        PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store role name for group");
+/**
+ * @brief Find or create the plugin @p objname and apply a key/value to it.
+ *
+ * @param config   The global config being built.
+ * @param objname  Plugin name (from the section header).
+ * @param name     Key: "path" or an option name.
+ * @param value    Value string.
+ * @return 0 on success, -1 on allocation failure.
+ */
+static int plugin_find_and_add_value(struct config *config, const char *objname, const char *name, const char *value)
+{
+    struct plugin_config *plugin = NULL;
+
+    for (size_t i = 0; i < config->plugins.len; i++) {
+        if (strcmp(config->plugins.d[i]->name, objname) == 0) {
+            plugin = config->plugins.d[i];
+            break;
+        }
+    }
+
+    if (plugin == NULL) {
+        _cleanup_(cleanup_plugin_configp)
+        struct plugin_config *new_plugin = calloc(1, sizeof(*new_plugin));
+        PROPAGATE_ERROR_NULL_STDC_LOG(new_plugin, LOG_ERR, "Could not allocate plugin %s", objname);
+
+        new_plugin->name = strdup(objname);
+        PROPAGATE_ERROR_NULL_STDC_LOG(new_plugin->name, LOG_ERR, "Could not allocate plugin name");
+
+        plugin = new_plugin;
+        int ret = plugin_config_ptr_array_push_move(&config->plugins, &new_plugin);
+        PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store plugin %s", objname);
+    }
+
+    if (strcmp(name, "path") == 0) {
+        char *path = strdup(value);
+        PROPAGATE_ERROR_NULL_STDC_LOG(path, LOG_ERR, "Could not allocate plugin path");
+
+        free(plugin->path);
+        plugin->path = path;
 
         return 0;
-    } else {
+    }
+
+    _cleanup_(cleanup_free)
+    char *key = strdup(name);
+    PROPAGATE_ERROR_NULL_STDC_LOG(key, LOG_ERR, "Could not allocate plugin option");
+
+    _cleanup_(cleanup_free)
+    char *val = strdup(value);
+    PROPAGATE_ERROR_NULL_STDC_LOG(val, LOG_ERR, "Could not allocate plugin option");
+
+    int ret = str_array_push_move(&plugin->option_keys, &key);
+    PROPAGATE_ERROR_STDC_LOG(ret, LOG_ERR, "Could not store plugin option");
+
+    ret = str_array_push_move(&plugin->option_values, &val);
+    if (ret == -1) {
+        /* Drop the key again so the arrays stay parallel. */
+        char *orphan = NULL;
+        str_array_pop_safe(&plugin->option_keys, &orphan);
+        free(orphan);
+
+        LOG(LOG_ERR, "Could not store plugin option: %m");
         return -1;
     }
+
+    return 0;
+}
+
+/**
+ * @brief Check that every plugin section names an absolute path.
+ * @return 0 if all plugins are valid, -1 otherwise.
+ */
+static int validate_plugins(const struct config *config)
+{
+    for (size_t i = 0; i < config->plugins.len; i++) {
+        const struct plugin_config *plugin = config->plugins.d[i];
+
+        FAIL_IF_LOG(plugin->path == NULL, LOG_ERR, "Plugin %s: no path set", plugin->name);
+        FAIL_IF_LOG(plugin->path[0] != '/', LOG_ERR,
+                    "Plugin %s: path must be absolute: '%s'", plugin->name, plugin->path);
+    }
+
+    return 0;
 }
 
 /* ========================================================================
@@ -1297,27 +1272,26 @@ static int group_add_value(struct group_config *group, const char *name, const c
  */
 static int set_user_uid(uid_t *uid, const char *name)
 {
-    size_t bufsz = BUFSIZ;
-    int ret;
     struct passwd pwd;
-    struct passwd *result;
+    struct passwd *result = NULL;
+    int ret;
 
-    do {
+    for (size_t bufsz = BUFSIZ;; bufsz *= 2) {
+        _cleanup_(cleanup_free)
         char *buf = malloc(bufsz);
-        PROPAGATE_ERROR_NULL_STDC_LOG(buf, LOG_ERR, "Failed malloc in get_user_uid");
+        PROPAGATE_ERROR_NULL_STDC_LOG(buf, LOG_ERR, "Failed malloc in set_user_uid");
 
-retry:
-        ret = getpwnam_r(name, &pwd, buf, bufsz, &result);
-        if (ret == EINTR) {
-            goto retry;
+        do {
+            ret = getpwnam_r(name, &pwd, buf, bufsz, &result);
+        } while (ret == EINTR);
+
+        if (ret != ERANGE) {
+            break;
         }
+    }
 
-        free(buf);
-
-        bufsz *= 2;
-    } while (ret == ERANGE);
-
-    PROPAGATE_ERROR_NULL_STDC_LOG(result, LOG_ERR, "User %s not found", name);
+    /* getpwnam_r returns its error rather than setting errno. */
+    FAIL_ERRNO_IF_LOG(result == NULL, ret != 0 ? ret : ENOENT, LOG_ERR, "User %s not found: %m", name);
 
     *uid = result->pw_uid;
     return 0;
@@ -1332,27 +1306,26 @@ retry:
  */
 static int set_group_gid(gid_t *gid, const char *name)
 {
-    size_t bufsz = BUFSIZ;
+    struct group grp;
+    struct group *result = NULL;
     int ret;
-    struct group pwd;
-    struct group *result;
 
-    do {
+    for (size_t bufsz = BUFSIZ;; bufsz *= 2) {
+        _cleanup_(cleanup_free)
         char *buf = malloc(bufsz);
         PROPAGATE_ERROR_NULL_STDC_LOG(buf, LOG_ERR, "Failed malloc in set_group_gid");
 
-retry:
-        ret = getgrnam_r(name, &pwd, buf, bufsz, &result);
-        if (ret == EINTR) {
-            goto retry;
+        do {
+            ret = getgrnam_r(name, &grp, buf, bufsz, &result);
+        } while (ret == EINTR);
+
+        if (ret != ERANGE) {
+            break;
         }
+    }
 
-        free(buf);
-
-        bufsz *= 2;
-    } while (ret == ERANGE);
-
-    PROPAGATE_ERROR_NULL_STDC_LOG(result, LOG_ERR, "Group %s not found", name);
+    /* getgrnam_r returns its error rather than setting errno. */
+    FAIL_ERRNO_IF_LOG(result == NULL, ret != 0 ? ret : ENOENT, LOG_ERR, "Group %s not found: %m", name);
 
     *gid = result->gr_gid;
     return 0;
@@ -1377,47 +1350,14 @@ retry:
 static int assign_users_roles(struct config *config)
 {
     /* Resolve the default (wildcard) user first. */
-    int ret = assign_user_roles(config, config->default_user);
+    struct user_config *user = config->default_user;
+    int ret = resolve_role_names(config, &user->role_names, &user->roles, "user", user->name);
     PROPAGATE_ERROR(ret);
 
     for (size_t i = 0; i < config->users.len; i++) {
-        ret = assign_user_roles(config, config->users.d[i]);
+        user = config->users.d[i];
+        ret = resolve_role_names(config, &user->role_names, &user->roles, "user", user->name);
         PROPAGATE_ERROR(ret);
-    }
-
-    return 0;
-}
-
-/**
- * @brief Resolve role name references for a single user config.
- *
- * For each role name string in user->role_names, searches config->roles for
- * a matching role and pushes a reference pointer into user->roles. If a role
- * name is not found, a warning is logged but processing continues (the user
- * simply will not receive that role's permissions).
- *
- * @param config  The global config (provides the roles array to search).
- * @param user    The user config whose role names are being resolved.
- * @return 0 on success, -1 on allocation error.
- */
-static int assign_user_roles(struct config *config, struct user_config *user)
-{
-    for (size_t j = 0; j < user->role_names.len; j++) {
-        bool found_role_name = false;
-
-        for (size_t k = 0; k < config->roles.len; k++) {
-            if (strcmp(user->role_names.d[j], config->roles.d[k]->name) == 0) {
-                int ret = role_ref_array_push(&user->roles, config->roles.d[k]);
-                PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed allocation in assign_user_roles");
-
-                found_role_name = true;
-                break;
-            }
-        }
-
-        if (!found_role_name) {
-            LOG(LOG_WARNING, "Failed to find user role %s for user %s", user->role_names.d[j], user->name);
-        }
     }
 
     return 0;
@@ -1432,7 +1372,8 @@ static int assign_user_roles(struct config *config, struct user_config *user)
 static int assign_groups_roles(struct config *config)
 {
     for (size_t i = 0; i < config->groups.len; i++) {
-        int ret = assign_group_roles(config, config->groups.d[i]);
+        struct group_config *group = config->groups.d[i];
+        int ret = resolve_role_names(config, &group->role_names, &group->roles, "group", group->name);
         PROPAGATE_ERROR(ret);
     }
 
@@ -1440,24 +1381,34 @@ static int assign_groups_roles(struct config *config)
 }
 
 /**
- * @brief Resolve role name references for a single group config.
+ * @brief Resolve the role names of one user or group config.
  *
- * Mirrors assign_user_roles() but operates on a group_config. Unresolved
- * role names produce a warning but do not cause a hard failure.
+ * For each name in @p role_names, searches config->roles for a matching role
+ * and pushes a reference into @p roles.  An unknown role name is logged but
+ * not fatal: the user or group simply does not receive that role.
  *
- * @param config  The global config (provides the roles array to search).
- * @param group   The group config whose role names are being resolved.
+ * @param config      The global config (provides the roles array to search).
+ * @param role_names  Role names collected while parsing.
+ * @param roles       Receives the resolved (non-owning) role references.
+ * @param owner_kind  "user" or "group", for the log message.
+ * @param owner_name  Name of the user or group, for the log message.
  * @return 0 on success, -1 on allocation error.
  */
-static int assign_group_roles(struct config *config, struct group_config *group)
+static int resolve_role_names(
+    const struct config *config,
+    const struct str_array *role_names,
+    struct role_ref_array *roles,
+    const char *owner_kind,
+    const char *owner_name
+)
 {
-    for (size_t j = 0; j < group->role_names.len; j++) {
+    for (size_t j = 0; j < role_names->len; j++) {
         bool found_role_name = false;
 
         for (size_t k = 0; k < config->roles.len; k++) {
-            if (strcmp(group->role_names.d[j], config->roles.d[k]->name) == 0) {
-                int ret = role_ref_array_push(&group->roles, config->roles.d[k]);
-                PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed allocation in assign_group_roles");
+            if (strcmp(role_names->d[j], config->roles.d[k]->name) == 0) {
+                int ret = role_ref_array_push(roles, config->roles.d[k]);
+                PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed allocation resolving roles of %s %s", owner_kind, owner_name);
 
                 found_role_name = true;
                 break;
@@ -1465,7 +1416,8 @@ static int assign_group_roles(struct config *config, struct group_config *group)
         }
 
         if (!found_role_name) {
-            LOG(LOG_WARNING, "Failed to find group role %s for group %s", group->role_names.d[j], group->name);
+            LOG(LOG_WARNING, "Failed to find %s role %s for %s %s",
+                owner_kind, role_names->d[j], owner_kind, owner_name);
         }
     }
 

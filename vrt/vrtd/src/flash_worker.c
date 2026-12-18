@@ -197,19 +197,6 @@ static void cleanup_mutex_unlockp(pthread_mutex_t **mutexp)
 }
 
 /**
- * Cleanup helper: close a file descriptor and reset it to -1.
- */
-static void cleanup_close_fd(int *fdp)
-{
-    if (fdp == NULL || *fdp < 0) {
-        return;
-    }
-
-    (void) close(*fdp);
-    *fdp = -1;
-}
-
-/**
  * Worker thread entry point.
  *
  * Runs for the entire lifetime of the flash_worker following a
@@ -313,13 +300,11 @@ static void *flash_worker_thread(void *arg)
 static int flash_worker_init_sync_primitives(struct flash_worker *worker)
 {
     int pthread_ret = pthread_mutex_init(&worker->mutex, NULL);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to initialize flash worker mutex (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to initialize flash worker mutex (code=%d)", pthread_ret);
     worker->mutex_initialized = true;
 
     pthread_ret = pthread_cond_init(&worker->cond, NULL);
-    ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to initialize flash worker condition variable (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to initialize flash worker condition variable (code=%d)", pthread_ret);
     worker->cond_initialized = true;
 
     return 0;
@@ -346,7 +331,7 @@ static void flash_worker_release_resources(struct flash_worker *worker)
         worker->thread_started = false;
     }
 
-    cleanup_close_fd(&worker->input_fd);
+    cleanup_fd(&worker->input_fd);
 
     if (worker->cond_initialized) {
         (void) pthread_cond_destroy(&worker->cond);
@@ -411,8 +396,7 @@ static int flash_worker_init(struct flash_worker *worker)
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to initialize flash worker synchronization primitives");
 
     int pthread_ret = pthread_create(&worker->thread, NULL, flash_worker_thread, worker);
-    ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to create flash worker thread (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to create flash worker thread (code=%d)", pthread_ret);
     worker->thread_started = true;
 
     /* Initialization succeeded -- disarm the rollback guard. */
@@ -458,26 +442,24 @@ static int flash_worker_submit_job_async(
     PROPAGATE_ERROR_NULL_LOG(devices, LOG_ERR, "%s called with null devices", caller);
     PROPAGATE_ERROR_NULL_LOG(job_id_out, LOG_ERR, "%s called with null job_id_out", caller);
     if (job_kind == FLASH_WORKER_JOB_PROGRAM) {
-        PROPAGATE_ERROR_LOG(
-            (input_fd >= 0) ? 0 : -1,
+        FAIL_IF_LOG(input_fd < 0, LOG_ERR, "%s called with invalid fd %d", caller, input_fd);
+    } else {
+        FAIL_IF_LOG(
+            job_kind != FLASH_WORKER_JOB_RESET,
             LOG_ERR,
-            "%s called with invalid fd %d",
+            "%s called with invalid job kind %d",
             caller,
-            input_fd
+            (int)job_kind
         );
-    } else if (job_kind != FLASH_WORKER_JOB_RESET) {
-        PROPAGATE_ERROR_LOG(-1, LOG_ERR, "%s called with invalid job kind %d", caller, (int)job_kind);
     }
 
     int pthread_ret = pthread_mutex_lock(&worker->mutex);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
     _cleanup_(cleanup_mutex_unlockp)
     pthread_mutex_t *locked_mutex = &worker->mutex;
 
     /* Reject if busy, stopping, or already holding a pending job. */
-    ret = (worker->stop || worker->busy || worker->queued) ? -1 : 0;
-    PROPAGATE_ERROR_LOG(ret, LOG_WARNING, "Flash worker is busy or stopping");
+    FAIL_IF_LOG(worker->stop || worker->busy || worker->queued, LOG_WARNING, "Flash worker is busy or stopping");
 
     worker->job_kind = job_kind;
     worker->input_fd = input_fd;
@@ -563,8 +545,7 @@ int flash_worker_poll_result(struct flash_worker *worker, bool *done, uint16_t *
     PROPAGATE_ERROR_NULL_LOG(result, LOG_ERR, "flash_worker_poll_result called with null result pointer");
 
     int pthread_ret = pthread_mutex_lock(&worker->mutex);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
     _cleanup_(cleanup_mutex_unlockp)
     pthread_mutex_t *locked_mutex = &worker->mutex;
 
@@ -599,19 +580,12 @@ int flash_worker_poll_status_for_owner(
     PROPAGATE_ERROR_NULL_LOG(status, LOG_ERR, "flash_worker_poll_status called with null status pointer");
 
     int pthread_ret = pthread_mutex_lock(&worker->mutex);
-    int ret = pthread_ret == 0 ? 0 : -1;
-    PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
+    FAIL_IF_LOG(pthread_ret != 0, LOG_ERR, "Failed to lock flash worker mutex (code=%d)", pthread_ret);
     _cleanup_(cleanup_mutex_unlockp)
     pthread_mutex_t *locked_mutex = &worker->mutex;
 
-    if (job_id == 0 || job_id != worker->job_id) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (owner_conn_id != 0 && owner_conn_id != worker->owner_conn_id) {
-        errno = EACCES;
-        return -1;
-    }
+    FAIL_ERRNO_IF(job_id == 0 || job_id != worker->job_id, ENOENT);
+    FAIL_ERRNO_IF(owner_conn_id != 0 && owner_conn_id != worker->owner_conn_id, EACCES);
 
     *status = worker->status;
     status->elapsed_msec = elapsed_msec_since(worker->started_msec);

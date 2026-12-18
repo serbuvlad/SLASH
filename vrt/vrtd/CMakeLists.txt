@@ -81,6 +81,18 @@ pkg_check_modules(INIH REQUIRED IMPORTED_TARGET inih)
 
 add_subdirectory(src)
 
+# Plugins build against <vrtd/plugin.h> by linking vrtd::plugin_api.  The
+# <vrtd/wire.h> it includes needs libslash's UAPI headers, but a plugin does
+# not link libslash, so only its include directories are passed on.
+add_library(vrtd_plugin_api INTERFACE)
+target_include_directories(vrtd_plugin_api INTERFACE
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  $<TARGET_PROPERTY:slash::slash,INTERFACE_INCLUDE_DIRECTORIES>
+)
+set_target_properties(vrtd_plugin_api PROPERTIES EXPORT_NAME plugin_api)
+add_library(vrtd::plugin_api ALIAS vrtd_plugin_api)
+
 add_subdirectory(libvrtd)
 add_subdirectory(libvrtdpp)
 
@@ -110,7 +122,7 @@ install(
 )
 
 install(
-  TARGETS libvrtd libvrtdpp
+  TARGETS libvrtd libvrtdpp vrtd_plugin_api
   EXPORT  vrtdTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

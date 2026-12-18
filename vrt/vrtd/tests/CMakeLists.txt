@@ -37,3 +37,27 @@ add_vrtd_test(reset_test reset_test.cpp)
 add_vrtd_test(clock_test clock_test.cpp)
 add_vrtd_test(shell_build_id_test shell_build_id_test.cpp)
 add_vrtd_test(hbm_strip_test hbm_strip_test.cpp)
+add_vrtd_test(request_test request_test.cpp)
+
+# Plugins for plugin_test: a working one, one built for another plugin API
+# version, and one that exports no vrtd_plugin_info.
+foreach(variant "" _badver _noinfo)
+  add_library(vrtd_test_plugin${variant} MODULE test_plugin.c)
+  target_link_libraries(vrtd_test_plugin${variant} PRIVATE vrtd_plugin_api)
+  set_target_properties(vrtd_test_plugin${variant} PROPERTIES
+    PREFIX ""
+    C_STANDARD 11
+    C_EXTENSIONS YES
+    C_VISIBILITY_PRESET hidden
+  )
+endforeach()
+target_compile_definitions(vrtd_test_plugin_badver PRIVATE TEST_PLUGIN_API_VERSION=999)
+target_compile_definitions(vrtd_test_plugin_noinfo PRIVATE TEST_PLUGIN_NO_INFO)
+
+add_vrtd_test(plugin_test plugin_test.cpp)
+add_dependencies(plugin_test vrtd_test_plugin vrtd_test_plugin_badver vrtd_test_plugin_noinfo)
+target_compile_definitions(plugin_test PRIVATE
+  TEST_PLUGIN_PATH="$<TARGET_FILE:vrtd_test_plugin>"
+  TEST_PLUGIN_BADVER_PATH="$<TARGET_FILE:vrtd_test_plugin_badver>"
+  TEST_PLUGIN_NOINFO_PATH="$<TARGET_FILE:vrtd_test_plugin_noinfo>"
+)

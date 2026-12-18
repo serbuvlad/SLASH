@@ -33,6 +33,15 @@ add_library(vrtd_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/flash_worker.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hbm_strip.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hotplug.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/plugin_set.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_buffer.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_cfgmem.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_clock.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_design.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_device.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_hotplug.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/req_qdma.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/request.c
   ${CMAKE_CURRENT_SOURCE_DIR}/reset.c
   ${CMAKE_CURRENT_SOURCE_DIR}/serve.c
   ${CMAKE_CURRENT_SOURCE_DIR}/shell_build_id.c
@@ -60,6 +69,7 @@ target_link_libraries(vrtd_core
     PkgConfig::SYSTEMD
     PkgConfig::INIH
     Threads::Threads
+    ${CMAKE_DL_LIBS}
 )
 
 # Daemon executable

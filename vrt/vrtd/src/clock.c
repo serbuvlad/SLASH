@@ -57,6 +57,8 @@
  * TODO comments for future documentation.
  */
 
+#define _GNU_SOURCE
+
 #include "clock.h"
 
 #include <inttypes.h>
@@ -163,10 +165,7 @@
  */
 static int clock_driver_init(struct clock_driver *clk, struct slash_ctldev *ctl)
 {
-    if (clk == NULL || ctl == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
+    FAIL_ERRNO_IF(clk == NULL || ctl == NULL, EINVAL);
 
     *clk = (struct clock_driver) {
         .ctl = ctl,
@@ -187,17 +186,12 @@ static int clock_driver_init(struct clock_driver *clk, struct slash_ctldev *ctl)
      * open and a failure to open it is a failure to construct the driver.
      */
     clk->bar = slash_bar_file_open(ctl, CLOCK_DRIVER_BAR_NUMBER, O_CLOEXEC);
-    if (clk->bar == NULL) {
-        LOG(LOG_ERR, "clock_driver: failed to open BAR%d: %m", CLOCK_DRIVER_BAR_NUMBER);
-        return -1;
-    }
+    PROPAGATE_ERROR_NULL_STDC_LOG(clk->bar, LOG_ERR, "clock_driver: failed to open BAR%d", CLOCK_DRIVER_BAR_NUMBER);
 
     /* Map the BAR into the process address space for direct MMIO register access. */
     clk->regs = (volatile uint32_t *) clk->bar->map;
     clk->len = clk->bar->len;
-    if (clk->regs == NULL || clk->len == 0) {
-        return -1;
-    }
+    FAIL_IF(clk->regs == NULL || clk->len == 0);
 
     return 0;
 }
@@ -263,14 +257,8 @@ void cleanup_clock_driver(struct clock_driver *clk)
  */
 static int clock_driver_check_bounds(const struct clock_driver *clk, uint32_t offset)
 {
-    if (clk == NULL || clk->regs == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (offset + sizeof(uint32_t) > clk->len) {
-        errno = EOVERFLOW;
-        return -1;
-    }
+    FAIL_ERRNO_IF(clk == NULL || clk->regs == NULL, EINVAL);
+    FAIL_ERRNO_IF(offset + sizeof(uint32_t) > clk->len, EOVERFLOW);
     return 0;
 }
 
@@ -318,17 +306,15 @@ static int clock_driver_w32_verify(struct clock_driver *clk, uint32_t offset, ui
     clock_driver_w32(clk, offset, value);
 
     uint32_t readback = clock_driver_r32(clk, offset);
-    if (readback != value) {
-        LOG(
-            LOG_ERR,
-            "clock_driver: register 0x%08x read back as 0x%08x after writing 0x%08x",
-            offset,
-            readback,
-            value
-        );
-        errno = EIO;
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(
+        readback != value,
+        EIO,
+        LOG_ERR,
+        "clock_driver: register 0x%08x read back as 0x%08x after writing 0x%08x",
+        offset,
+        readback,
+        value
+    );
 
     return 0;
 }
@@ -638,9 +624,7 @@ static int clock_driver_update_o(struct clock_driver *clk, uint32_t wizard_offse
     uint32_t counts = 0;
     clock_wizard_encode_leaf(clk->o, &ctrl, &counts);
 
-    if (clock_driver_w32_verify(clk, reg_off, ctrl) != 0) {
-        return -1;
-    }
+    PROPAGATE_ERROR(clock_driver_w32_verify(clk, reg_off, ctrl));
 
     return clock_driver_w32_verify(clk, reg_off + 4u, counts);
 }
@@ -664,9 +648,7 @@ static int clock_driver_update_d(struct clock_driver *clk, uint32_t wizard_offse
     uint32_t div_edge = d % 2u;
     reg |= (div_edge << XCLK_WIZ_REG12_EDGE_SHIFT);
 
-    if (clock_driver_w32_verify(clk, clock_driver_reg(wizard_offset, XCLK_WIZ_REG12_OFFSET), reg) != 0) {
-        return -1;
-    }
+    PROPAGATE_ERROR(clock_driver_w32_verify(clk, clock_driver_reg(wizard_offset, XCLK_WIZ_REG12_OFFSET), reg));
 
     return clock_driver_w32_verify(clk, clock_driver_reg(wizard_offset, XCLK_WIZ_REG13_OFFSET), (high_time | (high_time << 8u)));  /* TODO(vserbu): explain this register offset/bit field */
 }
@@ -688,9 +670,7 @@ static int clock_driver_update_m(struct clock_driver *clk, uint32_t wizard_offse
 
     uint32_t div_edge = m % 2u;
     uint32_t high_time = m / 2u;
-    if (clock_driver_w32_verify(clk, clock_driver_reg(wizard_offset, XCLK_WIZ_REG2_OFFSET), (high_time | (high_time << 8u))) != 0) {  /* TODO(vserbu): explain this register offset/bit field */
-        return -1;
-    }
+    PROPAGATE_ERROR(clock_driver_w32_verify(clk, clock_driver_reg(wizard_offset, XCLK_WIZ_REG2_OFFSET), (high_time | (high_time << 8u))));  /* TODO(vserbu): explain this register offset/bit field */
 
     uint32_t reg = XCLK_WIZ_REG1_PREDIV2 | XCLK_WIZ_REG1_EN | XCLK_WIZ_REG1_MX;  /* TODO(vserbu): explain this register offset/bit field */
     if (div_edge) {
@@ -753,9 +733,7 @@ static void clock_driver_trigger_reconfig(struct clock_driver *clk, uint32_t wiz
 static int clock_driver_wait_for_lock(struct clock_driver *clk, uint32_t wizard_offset, uint32_t timeout_ms)
 {
     struct timespec start;
-    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        return -1;
-    }
+    PROPAGATE_ERROR(clock_gettime(CLOCK_MONOTONIC, &start));
 
     for (;;) {
         /* Check the LOCK bit in the status register. */
@@ -765,9 +743,7 @@ static int clock_driver_wait_for_lock(struct clock_driver *clk, uint32_t wizard_
 
         /* Compute elapsed time and check against timeout. */
         struct timespec now;
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            return -1;
-        }
+        PROPAGATE_ERROR(clock_gettime(CLOCK_MONOTONIC, &now));
 
         time_t sec = now.tv_sec - start.tv_sec;
         long nsec_signed = now.tv_nsec - start.tv_nsec;
@@ -780,10 +756,7 @@ static int clock_driver_wait_for_lock(struct clock_driver *clk, uint32_t wizard_
         uint64_t nsec = (uint64_t)nsec_signed;
         elapsed_ms += nsec / 1000000ull;
 
-        if (elapsed_ms > timeout_ms) {
-            errno = ETIMEDOUT;
-            return -1;
-        }
+        FAIL_ERRNO_IF(elapsed_ms > timeout_ms, ETIMEDOUT);
 
         (void) usleep(100);
     }
@@ -1082,17 +1055,15 @@ static int clock_driver_try_set_rate_hz(
     bool no_exceed
 )
 {
-    if (clk == NULL || rate_hz_inout == NULL || *rate_hz_inout == 0) {
-        errno = EINVAL;
-        LOG(
-            LOG_WARNING,
-            "clock_driver: invalid set_rate arguments (clk=%p rate_ptr=%p rate_hz=%u)",
-            (void *)clk,
-            (void *)rate_hz_inout,
-            (rate_hz_inout != NULL) ? *rate_hz_inout : 0u
-        );
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(
+        clk == NULL || rate_hz_inout == NULL || *rate_hz_inout == 0,
+        EINVAL,
+        LOG_WARNING,
+        "clock_driver: invalid set_rate arguments (clk=%p rate_ptr=%p rate_hz=%u)",
+        (void *)clk,
+        (void *)rate_hz_inout,
+        (rate_hz_inout != NULL) ? *rate_hz_inout : 0u
+    );
 
     struct clock_candidate candidates[CLOCK_DRIVER_DEFAULT_MAX_CANDIDATES];
     size_t count = clock_driver_generate_candidates(
@@ -1102,15 +1073,13 @@ static int clock_driver_try_set_rate_hz(
         CLOCK_DRIVER_DEFAULT_MAX_CANDIDATES,
         no_exceed
     );
-    if (count == 0) {
-        errno = ERANGE;
-        LOG(
-            LOG_WARNING,
-            "clock_driver: failed to calculate divisors for request_hz=%u: %m",
-            *rate_hz_inout
-        );
-        return -1;
-    }
+    FAIL_ERRNO_IF_LOG(
+        count == 0,
+        ERANGE,
+        LOG_WARNING,
+        "clock_driver: failed to calculate divisors for request_hz=%u: %m",
+        *rate_hz_inout
+    );
 
     /* Try each candidate in priority order until one achieves PLL lock. */
     for (size_t i = 0; i < count; ++i) {
@@ -1176,24 +1145,22 @@ static int clock_driver_try_set_rate_hz(
             uint64_t readback_delta_hz = (reported > predicted_rate_hz)
                 ? (reported - predicted_rate_hz)
                 : (predicted_rate_hz - reported);
-            if (readback_delta_hz > clk->min_err_hz) {
-                LOG(
-                    LOG_ERR,
-                    "clock_driver: readback disagrees with programmed configuration:"
-                    " predicted_hz=%" PRIu64 " reported_hz=%" PRIu64 " delta_hz=%" PRIu64
-                    " m=%u d=%u o=%u wiz=0x%08x clk=%u",
-                    predicted_rate_hz,
-                    reported,
-                    readback_delta_hz,
-                    clk->m,
-                    clk->d,
-                    clk->o,
-                    wizard_offset,
-                    clock_id
-                );
-                errno = EIO;
-                return -1;
-            }
+            FAIL_ERRNO_IF_LOG(
+                readback_delta_hz > clk->min_err_hz,
+                EIO,
+                LOG_ERR,
+                "clock_driver: readback disagrees with programmed configuration:"
+                " predicted_hz=%" PRIu64 " reported_hz=%" PRIu64 " delta_hz=%" PRIu64
+                " m=%u d=%u o=%u wiz=0x%08x clk=%u",
+                predicted_rate_hz,
+                reported,
+                readback_delta_hz,
+                clk->m,
+                clk->d,
+                clk->o,
+                wizard_offset,
+                clock_id
+            );
 
             /*
              * The first candidate that locks wins, which may be well below the
@@ -1224,18 +1191,16 @@ static int clock_driver_try_set_rate_hz(
             return 0;
         }
 
-        if (ok == -2) {
-            LOG(
-                LOG_ERR,
-                "clock_driver: aborting set_rate request_hz=%u: wizard register window"
-                " is not responding (wiz=0x%08x clk=%u)",
-                *rate_hz_inout,
-                wizard_offset,
-                clock_id
-            );
-            errno = EIO;
-            return -1;
-        }
+        FAIL_ERRNO_IF_LOG(
+            ok == -2,
+            EIO,
+            LOG_ERR,
+            "clock_driver: aborting set_rate request_hz=%u: wizard register window"
+            " is not responding (wiz=0x%08x clk=%u)",
+            *rate_hz_inout,
+            wizard_offset,
+            clock_id
+        );
 
         LOG(
             LOG_WARNING,
@@ -1255,6 +1220,71 @@ static int clock_driver_try_set_rate_hz(
 }
 
 /**
+ * Shared body of the clock_driver_get_*_region_rate_hz() functions below.
+ * @p region names the region in log messages.
+ */
+static int clock_driver_get_region_rate_hz(
+    struct clock_driver *clk,
+    uint32_t wizard_offset,
+    const char *region,
+    uint32_t *rate_hz_out
+)
+{
+    FAIL_ERRNO_IF(rate_hz_out == NULL, EINVAL);
+    PROPAGATE_ERROR(clock_driver_check_wizard_bounds(clk, wizard_offset));
+
+    uint64_t rate = 0;
+    enum clock_read status = clock_driver_get_rate_hz(
+        clk,
+        wizard_offset,
+        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
+        &rate
+    );
+    FAIL_ERRNO_IF_LOG(status == CLOCK_READ_FAULT, EIO, LOG_ERR, "clock_driver: %s region wizard registers unreadable", region);
+    if (status == CLOCK_READ_UNCONFIGURED) {
+        LOG(LOG_INFO, "clock_driver: %s region clock has not been configured", region);
+    }
+    /* Zero reports "unconfigured" to the caller; it is not a realizable rate. */
+    *rate_hz_out = (uint32_t)rate;
+    return 0;
+}
+
+/**
+ * Shared body of the clock_driver_set_*_region_rate_hz() functions below.
+ * @p region names the region in log messages.
+ */
+static int clock_driver_set_region_rate_hz(
+    struct clock_driver *clk,
+    uint32_t wizard_offset,
+    const char *region,
+    uint32_t *rate_hz_inout,
+    bool no_exceed
+)
+{
+    PROPAGATE_ERROR_STDC_LOG(
+        clock_driver_check_wizard_bounds(clk, wizard_offset),
+        LOG_ERR,
+        "clock_driver: %s region wizard bounds check failed",
+        region
+    );
+    int ret = clock_driver_try_set_rate_hz(
+        clk,
+        wizard_offset,
+        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
+        rate_hz_inout,
+        no_exceed
+    );
+    PROPAGATE_ERROR_STDC_LOG(
+        ret,
+        LOG_WARNING,
+        "clock_driver: failed to set %s region frequency request_hz=%u",
+        region,
+        (rate_hz_inout != NULL) ? *rate_hz_inout : 0u
+    );
+    return 0;
+}
+
+/**
  * Get the current clock frequency of the SERVICE region.
  *
  * The service region wizard is at BAR4 + 0x00010000. This reads the
@@ -1266,32 +1296,7 @@ static int clock_driver_try_set_rate_hz(
  */
 int clock_driver_get_service_region_rate_hz(struct clock_driver *clk, uint32_t *rate_hz_out)
 {
-    if (rate_hz_out == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (clock_driver_check_wizard_bounds(clk, CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET) != 0) {
-        return -1;
-    }
-
-    uint64_t rate = 0;
-    enum clock_read status = clock_driver_get_rate_hz(
-        clk,
-        CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET,
-        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
-        &rate
-    );
-    if (status == CLOCK_READ_FAULT) {
-        LOG(LOG_ERR, "clock_driver: service region wizard registers unreadable");
-        errno = EIO;
-        return -1;
-    }
-    if (status == CLOCK_READ_UNCONFIGURED) {
-        LOG(LOG_INFO, "clock_driver: service region clock has not been configured");
-    }
-    /* Zero reports "unconfigured" to the caller; it is not a realizable rate. */
-    *rate_hz_out = (uint32_t)rate;
-    return 0;
+    return clock_driver_get_region_rate_hz(clk, CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET, "service", rate_hz_out);
 }
 
 /**
@@ -1311,25 +1316,8 @@ int clock_driver_set_service_region_rate_hz(
     bool no_exceed
 )
 {
-    if (clock_driver_check_wizard_bounds(clk, CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET) != 0) {
-        LOG(LOG_ERR, "clock_driver: service region wizard bounds check failed: %m");
-        return -1;
-    }
-    int ret = clock_driver_try_set_rate_hz(
-        clk,
-        CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET,
-        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
-        rate_hz_inout,
-        no_exceed
-    );
-    if (ret != 0) {
-        LOG(
-            LOG_WARNING,
-            "clock_driver: failed to set service region frequency request_hz=%u: %m",
-            (rate_hz_inout != NULL) ? *rate_hz_inout : 0u
-        );
-    }
-    return ret;
+    return clock_driver_set_region_rate_hz(clk, CLOCK_DRIVER_SERVICE_REGION_WIZARD_OFFSET,
+                                           "service", rate_hz_inout, no_exceed);
 }
 
 /*
@@ -1409,32 +1397,7 @@ int clock_driver_set_boundary_rate_hz(
  */
 int clock_driver_get_user_region_rate_hz(struct clock_driver *clk, uint32_t *rate_hz_out)
 {
-    if (rate_hz_out == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (clock_driver_check_wizard_bounds(clk, CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET) != 0) {
-        return -1;
-    }
-
-    uint64_t rate = 0;
-    enum clock_read status = clock_driver_get_rate_hz(
-        clk,
-        CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET,
-        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
-        &rate
-    );
-    if (status == CLOCK_READ_FAULT) {
-        LOG(LOG_ERR, "clock_driver: user region wizard registers unreadable");
-        errno = EIO;
-        return -1;
-    }
-    if (status == CLOCK_READ_UNCONFIGURED) {
-        LOG(LOG_INFO, "clock_driver: user region clock has not been configured");
-    }
-    /* Zero reports "unconfigured" to the caller; it is not a realizable rate. */
-    *rate_hz_out = (uint32_t)rate;
-    return 0;
+    return clock_driver_get_region_rate_hz(clk, CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET, "user", rate_hz_out);
 }
 
 /**
@@ -1454,23 +1417,5 @@ int clock_driver_set_user_region_rate_hz(
     bool no_exceed
 )
 {
-    if (clock_driver_check_wizard_bounds(clk, CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET) != 0) {
-        LOG(LOG_ERR, "clock_driver: user region wizard bounds check failed: %m");
-        return -1;
-    }
-    int ret = clock_driver_try_set_rate_hz(
-        clk,
-        CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET,
-        CLOCK_DRIVER_WIZARD_CLKOUT_ID,
-        rate_hz_inout,
-        no_exceed
-    );
-    if (ret != 0) {
-        LOG(
-            LOG_WARNING,
-            "clock_driver: failed to set user region frequency request_hz=%u: %m",
-            (rate_hz_inout != NULL) ? *rate_hz_inout : 0u
-        );
-    }
-    return ret;
+    return clock_driver_set_region_rate_hz(clk, CLOCK_DRIVER_USER_REGION_WIZARD_OFFSET, "user", rate_hz_inout, no_exceed);
 }

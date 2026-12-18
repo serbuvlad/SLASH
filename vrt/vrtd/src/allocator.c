@@ -45,7 +45,60 @@
 
 #include "allocator.h"
 
+#include <stdbool.h>
 #include <stdlib.h>
+
+/**
+ * First-fit scan of one region's @owners for @num_subregions consecutive free
+ * subregions.  On success the run is stamped with @client_id, its device-side
+ * address (@region_base plus the run's offset) is stored in @addr_out, and
+ * true is returned; false means the region has no such run.
+ */
+static bool allocator_region_claim(uint64_t owners[SUBREGIONS_PER_REGION],
+                                   uint64_t region_base,
+                                   uint64_t num_subregions,
+                                   uint64_t client_id,
+                                   uint64_t *addr_out)
+{
+    size_t contiguous_free = 0;
+    for (size_t subregion_idx = 0; subregion_idx < SUBREGIONS_PER_REGION; subregion_idx++) {
+        if (owners[subregion_idx] == 0) {
+            contiguous_free++;
+            if (contiguous_free == num_subregions) {
+                size_t start_subregion = subregion_idx + 1 - num_subregions;
+                for (size_t i = 0; i < num_subregions; i++) {
+                    owners[start_subregion + i] = client_id;
+                }
+                *addr_out = region_base + (start_subregion * SUBREGION_SIZE);
+                return true;
+            }
+        } else {
+            contiguous_free = 0;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Release @num_subregions of one region's @owners starting at @start_subregion,
+ * after verifying that @client_id owns every one of them (_BAD_ARGUMENT if not).
+ */
+static enum allocation_result allocator_region_release(uint64_t owners[SUBREGIONS_PER_REGION],
+                                                       size_t start_subregion,
+                                                       uint64_t num_subregions,
+                                                       uint64_t client_id)
+{
+    for (size_t i = 0; i < num_subregions; i++) {
+        if (owners[start_subregion + i] != client_id) {
+            return ALLOCATION_RESULT_BAD_ARGUMENT;
+        }
+    }
+    for (size_t i = 0; i < num_subregions; i++) {
+        owners[start_subregion + i] = 0;
+    }
+    return ALLOCATION_RESULT_SUCCESS;
+}
 
 /**
  * Create a new device memory map with all subregions marked as free.
@@ -118,24 +171,11 @@ enum allocation_result device_memory_map_allocate(struct device_memory_map *map,
         /* Scan all DDR regions for a contiguous run of free subregions
          * (first-fit across regions, first-fit within each region). */
         for (size_t region_idx = 0; region_idx < DDR_REGIONS; region_idx++) {
-            size_t contiguous_free = 0;
-            for (size_t subregion_idx = 0; subregion_idx < SUBREGIONS_PER_REGION; subregion_idx++) {
-                if (map->ddr_regions[region_idx].client_id[subregion_idx] == 0) {
-                    contiguous_free++;
-                    if (contiguous_free == num_subregions) {
-                        // Found a suitable block
-                        size_t start_subregion = subregion_idx + 1 - num_subregions;
-                        for (size_t i = 0; i < num_subregions; i++) {
-                            map->ddr_regions[region_idx].client_id[start_subregion + i] = client_id;
-                        }
-                        *addr_out = DDR_START_ADDRESS + (region_idx * REGION_SIZE) +
-                                    (start_subregion * SUBREGION_SIZE);
-                        *size = num_subregions * SUBREGION_SIZE;
-                        return ALLOCATION_RESULT_SUCCESS;
-                    }
-                } else {
-                    contiguous_free = 0;
-                }
+            if (allocator_region_claim(map->ddr_regions[region_idx].client_id,
+                                       DDR_START_ADDRESS + (region_idx * REGION_SIZE),
+                                       num_subregions, client_id, addr_out)) {
+                *size = num_subregions * SUBREGION_SIZE;
+                return ALLOCATION_RESULT_SUCCESS;
             }
         }
         // No suitable block found
@@ -156,23 +196,11 @@ enum allocation_result device_memory_map_allocate(struct device_memory_map *map,
             return ALLOCATION_RESULT_BAD_ARGUMENT;
         }
 
-        size_t contiguous_free = 0;
-        for (size_t subregion_idx = 0; subregion_idx < SUBREGIONS_PER_REGION; subregion_idx++) {
-            if (map->hbm_regions[region_idx].client_id[subregion_idx] == 0) {
-                contiguous_free++;
-                if (contiguous_free == num_subregions) {
-                    size_t start_subregion = subregion_idx + 1 - num_subregions;
-                    for (size_t i = 0; i < num_subregions; i++) {
-                        map->hbm_regions[region_idx].client_id[start_subregion + i] = client_id;
-                    }
-                    *addr_out = HBM_START_ADDRESS + (region_idx * REGION_SIZE) +
-                                (start_subregion * SUBREGION_SIZE);
-                    *size = num_subregions * SUBREGION_SIZE;
-                    return ALLOCATION_RESULT_SUCCESS;
-                }
-            } else {
-                contiguous_free = 0;
-            }
+        if (allocator_region_claim(map->hbm_regions[region_idx].client_id,
+                                   HBM_START_ADDRESS + (region_idx * REGION_SIZE),
+                                   num_subregions, client_id, addr_out)) {
+            *size = num_subregions * SUBREGION_SIZE;
+            return ALLOCATION_RESULT_SUCCESS;
         }
 
         return ALLOCATION_RESULT_NO_MEMORY;
@@ -187,23 +215,11 @@ enum allocation_result device_memory_map_allocate(struct device_memory_map *map,
 
         /* Scan all HBM regions for a contiguous block of free subregions. */
         for (size_t region_idx = 0; region_idx < HBM_REGIONS; region_idx++) {
-            size_t contiguous_free = 0;
-            for (size_t subregion_idx = 0; subregion_idx < SUBREGIONS_PER_REGION; subregion_idx++) {
-                if (map->hbm_regions[region_idx].client_id[subregion_idx] == 0) {
-                    contiguous_free++;
-                    if (contiguous_free == num_subregions) {
-                        size_t start_subregion = subregion_idx + 1 - num_subregions;
-                        for (size_t i = 0; i < num_subregions; i++) {
-                            map->hbm_regions[region_idx].client_id[start_subregion + i] = client_id;
-                        }
-                        *addr_out = HBM_START_ADDRESS + (region_idx * REGION_SIZE) +
-                                    (start_subregion * SUBREGION_SIZE);
-                        *size = num_subregions * SUBREGION_SIZE;
-                        return ALLOCATION_RESULT_SUCCESS;
-                    }
-                } else {
-                    contiguous_free = 0;
-                }
+            if (allocator_region_claim(map->hbm_regions[region_idx].client_id,
+                                       HBM_START_ADDRESS + (region_idx * REGION_SIZE),
+                                       num_subregions, client_id, addr_out)) {
+                *size = num_subregions * SUBREGION_SIZE;
+                return ALLOCATION_RESULT_SUCCESS;
             }
         }
 
@@ -285,24 +301,10 @@ enum allocation_result device_memory_map_free(struct device_memory_map *map,
      * then clear ownership.  This avoids a partial free if any subregion
      * has been freed already or belongs to a different client. */
     if (ddr_regions != NULL) {
-        for (size_t i = 0; i < num_subregions; i++) {
-            if (ddr_regions[region_idx].client_id[start_subregion + i] != client_id) {
-                return ALLOCATION_RESULT_BAD_ARGUMENT;
-            }
-        }
-        for (size_t i = 0; i < num_subregions; i++) {
-            ddr_regions[region_idx].client_id[start_subregion + i] = 0;
-        }
-        return ALLOCATION_RESULT_SUCCESS;
+        return allocator_region_release(ddr_regions[region_idx].client_id,
+                                        start_subregion, num_subregions, client_id);
     }
 
-    for (size_t i = 0; i < num_subregions; i++) {
-        if (hbm_regions[region_idx].client_id[start_subregion + i] != client_id) {
-            return ALLOCATION_RESULT_BAD_ARGUMENT;
-        }
-    }
-    for (size_t i = 0; i < num_subregions; i++) {
-        hbm_regions[region_idx].client_id[start_subregion + i] = 0;
-    }
-    return ALLOCATION_RESULT_SUCCESS;
+    return allocator_region_release(hbm_regions[region_idx].client_id,
+                                    start_subregion, num_subregions, client_id);
 }
